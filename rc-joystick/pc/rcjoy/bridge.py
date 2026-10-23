@@ -70,7 +70,7 @@ AX_MIN, AX_MAX, AX_START = 0.6, 1.4, 1.0
 # Never +-1.0: JoystickReceiver casts s2 to int, and joystick_controller.py treats
 # s2 == 1 as a LAND edge. int(+-0.999) == 0.
 S2_LIMIT, S2_START = 0.999, 0.0
-MAX_RATE_HZ = 20    # Unity drains one datagram per frame; faster only builds a backlog
+MAX_RATE_HZ = 20    # every consumer runs at 20 Hz; a pre-2026-10-23 sim reads one datagram a frame
 DIAL_DEADBAND = 0.05
 MAX_DT_S = 0.2      # a slow tick must not turn into a knob jump
 
@@ -269,8 +269,8 @@ def parse_out(s):
 def main(args):
     outs = [parse_out(o) for o in (args.out or ["127.0.0.1:5055"])]
     if not 0 < args.rate <= MAX_RATE_HZ:
-        print("--rate must be in (0, %d] Hz: Unity's UDPReceiverManager reads one "
-              "datagram per frame, so anything faster builds a growing backlog"
+        print("--rate must be in (0, %d] Hz: every consumer runs at 20 Hz, and a Unity sim "
+              "older than 2026-10-23 reads one datagram per frame, so faster builds a backlog"
               % MAX_RATE_HZ, file=sys.stderr)
         return 2
     try:

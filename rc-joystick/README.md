@@ -283,12 +283,20 @@ What the simulator does with each field (`vr_swarm_simulation`, `InputManager.cs
 
 Two things the simulator does that matter for these tests:
 
-- **It keeps the last packet.** `sharedJoystickData` is only overwritten by a new datagram. When
-  the bridge stops sending (RC dropped, app stopped, cable pulled), the sim **keeps flying the
-  last stick values**. The Taranis path behaved the same way. A sim-side timeout that zeroes the
-  input after ~0.5 s would fix it.
-- **It reads one datagram per frame.** At 20 Hz from the bridge, the scene must run at ≥ 20 fps,
-  or a backlog builds and the input lags more and more.
+- **It neutralises the sticks after 0.5 s of silence.** When the bridge stops sending (RC
+  dropped, app stopped, cable pulled), `UDPReceiverManager.IsStale` goes true after
+  `staleAfterSeconds` (0.5 s), and in JOYSTICK mode `InputManager` zeroes pitch, roll, yaw and
+  throttle. Spread, `s1` and the gimbal keep their last values, so `d_ref` doesn't snap and the
+  panorama doesn't toggle. In ANY mode the keyboard takes over. The Console logs `joystick lost`
+  and `joystick back after …`. Until 2026-10-23 the sim kept flying the last stick values
+  forever, on the Taranis path too.
+- **It reads every queued datagram and uses only the newest.** Until 2026-10-23 it read one per
+  frame. Any frame slower than the bridge's 50 ms (the first frames after Play, a heavy view, a
+  scene below 20 fps) then left packets in the socket buffer: 64 KB, 435 packets, ~22 s of input.
+  The swarm flew them late, in order, and caught up only at `fps − 20` packets a second. Skipping
+  loses nothing, because the sticks, the knobs and `s1` are levels and `marks` is cumulative.
+  A scene that runs slower than the bridge now shows up as a Console line,
+  `skipped N stale joystick packets`, instead of as lag.
 
 ### Before every session
 
@@ -329,10 +337,15 @@ In the scene, `InputManager`'s Input Mode must be **JOYSTICK** (or ANY), and
 5. **Gimbal:** left dial → the FPV cameras pitch while you turn it, and stay put when you let go.
    C2 leaves both the spread and the pitch where they are.
 6. **Panorama:** C1 switches between the panorama and the feeds each press. No change at start.
-7. **Lag:** fly for 2–3 minutes, then release everything. The swarm must stop at once. If the
-   response lags more and more, the scene is below 20 fps (see above).
-8. **Dropout:** while flying forward, pull the RC's Ethernet. The sim keeps flying the last
-   command (see above). Plug it back in: control returns. Also try Stop on the RC.
+7. **Lag:** fly for 2–3 minutes, then release everything. The swarm must stop at once. To force
+   a backlog, press the editor's Pause for ~5 s while moving the sticks, then unpause. The swarm
+   must follow the sticks' current position at once, not replay those 5 s. The Console shows
+   `skipped N stale joystick packets`, with N ≈ 100.
+8. **Dropout:** turn the spread and the gimbal off their start values, fly forward, then pull the
+   RC's Ethernet. The swarm stops within ~0.8 s (the bridge's 0.3 s, then the sim's 0.5 s). The
+   spread, gimbal and panorama stay as they were, and the Console shows `joystick lost`. Plug it
+   back in: `joystick back after …`, and control returns. Also try Stop on the RC. The Pause in
+   step 7 must not log `joystick lost`.
 9. **Bridge restart:** stop and restart the bridge. The spread goes back to 1.0 and the pitch to
    mid-range: the knobs are not saved.
 10. **MSDK fallback:** on the RC, swipe up from the bottom edge and tap Home. The bridge warns

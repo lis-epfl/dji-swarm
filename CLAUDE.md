@@ -568,7 +568,11 @@ MSDK 5.3.0 RC key inventory: `rc-joystick/README.md`.
 - The bridge **sends only while the RC is fresh and usable**. `aircraft_linked` blocks it: a
   linked RC's sticks would also be flying that aircraft. It never pads a gap with neutral packets,
   so a dead RC reaches the swarm's [dropout failsafe](#critical-gotchas) exactly like an unplugged
-  Taranis. Output is ≤ 20 Hz because Unity's `UDPReceiverManager` drains one datagram per frame.
+  Taranis; the Unity sim's `UDPReceiverManager` neutralises the sticks after 0.5 s of silence.
+  Output is ≤ 20 Hz, the consumers' rate. A sim older than 2026-10-23 reads one datagram per
+  frame, so any frame slower than the sender queued packets in the socket buffer (64 KB, ~22 s
+  of input) and the swarm flew them late, in order. The sim now reads everything queued and keeps
+  only the newest packet.
   `s2` is clamped to ±0.999 because `joystick_controller.py` reads `int(s2) == 1` as LAND.
 
 ## Two protocols you will touch constantly
