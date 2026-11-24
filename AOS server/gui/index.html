@@ -210,7 +210,7 @@
   /* Preview panel for a footprint fetched by "Pick building", before it is
      committed as an obstacle and before one of its walls is kept as a facade. */
   #building-panel {
-    position: absolute; left: 10px; bottom: 10px; z-index: 1000; width: 310px;
+    position: absolute; left: 10px; bottom: 58px; z-index: 1000; width: 310px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
     box-shadow: 0 2px 14px rgba(0,0,0,.5); padding: 10px 12px;
     display: none; flex-direction: column; gap: 7px; font-size: 12px;
@@ -242,6 +242,63 @@
     border: 1px solid var(--line); border-radius: 4px; font-size: 11px;
     user-select: all;
   }
+  .obstacle-popup .op-meta { color: var(--muted); font-size: 11px; line-height: 1.45; }
+  .obstacle-popup .op-warn { color: #ff938c; font-size: 11px; }
+  .obstacle-popup button.op-act { border-color: #3fc0ff; color: #9fd8ff; margin-right: 4px; }
+
+  /* ---- Obstacles panel: every map-editing tool in one place (the controls
+     row does not wrap), plus the auto obstacle map and its draft review. ---- */
+  .side-panel {
+    position: absolute; left: 10px; bottom: 58px; z-index: 1000; width: 300px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: 0 2px 14px rgba(0,0,0,.5); padding: 10px 12px;
+    display: none; flex-direction: column; gap: 8px; font-size: 12px;
+  }
+  .side-panel.on { display: flex; }
+  .side-panel .sp-hd { display: flex; align-items: center; gap: 8px;
+                       font-weight: 700; font-size: 13px; }
+  .side-panel .sp-hd .sp-x { margin-left: auto; padding: 1px 7px; }
+  .side-panel .sp-sub { color: var(--muted); font-size: 11px; line-height: 1.45;
+                        font-weight: 400; font-variant-numeric: tabular-nums; }
+  .side-panel .sp-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .side-panel .sp-sec { border-top: 1px solid var(--line); padding-top: 8px;
+                        display: flex; flex-direction: column; gap: 6px; }
+  .side-panel button {
+    background: #21262d; border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  .side-panel button:hover:not(:disabled) { border-color: #3fc0ff; color: #9fd8ff; }
+  .side-panel button.primary { border-color: #3fc0ff; color: #9fd8ff; font-weight: 600; }
+  .side-panel button.danger { border-color: rgba(248,81,73,.55); color: #ff938c; }
+  .side-panel button.armed { border-color: #3fc0ff; background: rgba(63,192,255,.22);
+                             color: #9fd8ff; }
+  .side-panel button:disabled { opacity: .45; cursor: not-allowed; }
+  .side-panel input[type=number] {
+    width: 4.4em; background: #0d1117; color: var(--text); border: 1px solid var(--line);
+    border-radius: 4px; padding: 2px 4px; font-size: 12px;
+  }
+  .side-panel .legend { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px;
+                        color: var(--muted); }
+  .side-panel .legend i { display: inline-block; width: 10px; height: 10px;
+                          border-radius: 2px; margin-right: 3px; vertical-align: -1px; }
+  /* With the Obstacles panel open, the per-task panels sit to its right. */
+  body.op-open #building-panel, body.op-open #draft-panel,
+  body.op-open #snap-panel { left: 320px; }
+
+  #banner .chip.shapes-bad { background: rgba(248,81,73,.18); color: #ff938c;
+                             border-color: rgba(248,81,73,.45); }
+  #banner .chip.shapes-wait { background: rgba(255,210,63,.16); color: #ffd23f;
+                              border-color: rgba(255,210,63,.40); }
+
+  /* One-line transient message: rejections that used to fail silently. */
+  #toast {
+    position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%);
+    z-index: 1100; max-width: 60vw; padding: 7px 14px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--line); font-size: 12px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.5); display: none;
+  }
+  #toast.on { display: block; }
+  #toast.err { border-color: rgba(248,81,73,.6); color: #ff938c; }
 </style>
 </head>
 <body>
@@ -262,6 +319,11 @@
     <span class="chip" id="downwash-chip" style="display:none"></span>
     <span class="chip" id="rotcheck-chip" style="display:none"></span>
     <span class="chip" id="record-chip" style="display:none"></span>
+    <!-- Is the controller flying the obstacles this map shows? Hidden while
+         synced (or with no controller). -->
+    <span class="chip" id="shapes-chip" style="display:none"></span>
+    <!-- Why the last Start did nothing (controller meta.start_refused). -->
+    <span class="chip" id="refused-chip" style="display:none"></span>
   </div>
 
   <div id="panel">
@@ -311,17 +373,8 @@
       Gimbal <input type="range" id="gimbal-slider" min="-90" max="60" step="1" value="-10" />
       <span id="gimbal-val">-10&deg;</span>
     </label>
-    <button id="btn-pick-building"
-            title="Click a building on the map to add its real outline as an obstacle, then click one wall of that outline to keep it as a PLANAR inspection facade (Esc cancels). Outlines come from OpenStreetMap — crowd-sourced, so check one against the swisstopo Cadastral basemap before trusting it as a wall.">&#127970; Pick building</button>
-    <button id="btn-add-obstacle"
-            title="Draw a rectangular virtual obstacle: click and drag on the map (Esc cancels)">&#9635; Add obstacle</button>
-    <button id="btn-clear-obstacles" title="Delete all obstacles">Clear obstacles</button>
-    <button id="btn-clear-facades" title="Remove all saved inspection facades">Clear facades</button>
-    <button id="btn-add-fence"
-            title="Draw the geofence: click the polygon vertices on the map, then double-click or press Finish (Esc cancels). Drones crossing outside get VS disabled and leave the flock until Stop/Start.">&#11040; Add geofence</button>
-    <button id="btn-finish-fence" style="display:none"
-            title="Close the geofence polygon with the vertices placed so far">Finish fence</button>
-    <button id="btn-clear-fence" title="Remove the geofence">Clear fence</button>
+    <button id="btn-obstacles"
+            title="Obstacles and geofence: build the automatic building obstacle map, pick a building, draw a rectangle or the geofence, clear shapes">&#129521; Obstacles</button>
     <button id="btn-cohesion"
             title="Toggle the live Olfati-Saber cohesion-force curve (bottom-right): the spacing potential vs inter-drone distance for the current tuning, with each drone pair's present distance marked on the curve">&#128200; Cohesion plot</button>
     <button id="btn-recenter" title="Fit the map to all drones">Recenter on swarm</button>
@@ -338,6 +391,87 @@
     </div>
     <canvas id="cp-canvas"></canvas>
   </div>
+
+  <!-- Every map-editing tool. The element ids are the ones the controls row
+       used to carry, so the drawing code below is unchanged. -->
+  <div id="obs-panel" class="side-panel">
+    <div class="sp-hd">Obstacles <span class="sp-sub" id="op-counts"></span>
+      <button class="sp-x" id="op-close" title="Close">&#10005;</button></div>
+    <div class="sp-sec" id="op-automap" style="display:none">
+      <div class="sp-row">
+        <button id="btn-build-map" class="primary"
+                title="Build the building obstacle map for the geofence (or, without one, the current view) from the Swiss cadastral survey + swisstopo LiDAR heights. You review the result as a draft — click a building to drop it — and nothing is saved until you press Confirm.">&#127959; Build obstacle map</button>
+      </div>
+      <div class="sp-sub" id="op-prep"></div>
+    </div>
+    <div class="sp-sec">
+      <div class="sp-row">
+        <button id="btn-pick-building"
+                title="Click a building on the map to add its real outline as an obstacle, then click one wall of that outline to keep it as a PLANAR inspection facade (Esc cancels).">&#127970; Pick building</button>
+        <button id="btn-add-obstacle"
+                title="Draw a rectangular obstacle: click and drag on the map (Esc cancels). Satellite imagery leans tall buildings off their footprint — trace the BASE of the walls, or draw on the LiDAR relief layer, or use Snap to LiDAR in the rectangle's popup afterwards.">&#9635; Draw rectangle</button>
+      </div>
+      <div class="sp-row">
+        <button id="btn-add-fence"
+                title="Draw the geofence: click the polygon vertices on the map, then double-click or press Finish (Esc cancels). Drones crossing outside get VS disabled and leave the flock until Stop/Start.">&#11040; Add geofence</button>
+        <button id="btn-finish-fence" style="display:none"
+                title="Close the geofence polygon with the vertices placed so far">Finish fence</button>
+        <button id="btn-clear-fence" class="danger" title="Remove the geofence">Clear fence</button>
+      </div>
+    </div>
+    <div class="sp-sec">
+      <div class="sp-row">Clear obstacles:
+        <button id="btn-clear-auto" class="danger" title="Delete every obstacle from the automatic map (keeps hand-drawn ones)">Auto</button>
+        <button id="btn-clear-manual" class="danger" title="Delete every hand-drawn / picked obstacle (keeps the automatic map)">Manual</button>
+        <button id="btn-clear-obstacles" class="danger" title="Delete ALL obstacles">All</button>
+      </div>
+      <div class="sp-row">
+        <button id="btn-clear-facades" class="danger" title="Remove all saved inspection facades">Clear facades</button>
+      </div>
+    </div>
+    <div class="sp-sec">
+      <div class="sp-row">
+        <label class="sp-sub" title="swisstopo's hillshade of the LiDAR surface model, drawn over the imagery. Buildings and trees appear where they really are (no lean), so obstacles should sit exactly on them. Turn it on in the layer control (top right): 'LiDAR relief overlay'.">LiDAR relief overlay opacity
+          <input type="range" id="relief-opacity" min="10" max="100" step="5" value="55" style="width:90px;vertical-align:middle" /></label>
+      </div>
+    </div>
+  </div>
+
+  <!-- The automatic map's DRAFT: every building of the area, coloured by
+       height. Clicking one on the map drops or restores it; nothing is saved
+       until Confirm, and Start is refused while a draft is open. -->
+  <div id="draft-panel" class="side-panel">
+    <div class="sp-hd">Obstacle map draft <span class="sp-sub" id="dp-site"></span></div>
+    <div class="sp-sub" id="dp-counts"></div>
+    <div class="legend" id="dp-legend"></div>
+    <div class="sp-sub">Click a building on the map to drop or restore it.
+      <b style="color:#ff938c">Red dashed</b> = no LiDAR height (kept as a full
+      column) · <b style="color:#ffd23f">amber</b> = not in the cadastre (check
+      it on the imagery) · grey = dropped.</div>
+    <div class="sp-row">
+      <label class="sp-sub" title="Drop buildings lower than this (m above ground) — only if the swarm will never fly lower. Buildings without a LiDAR height are never dropped by this.">Skip below <input type="number" id="dp-minh" min="0" max="100" step="1" value="0" /> m</label>
+      <label class="sp-sub" title="Safety margin added around every building (eaves, GPS error)">Buffer <input type="number" id="dp-buf" min="0" max="5" step="0.5" value="0.5" /> m</label>
+      <label class="sp-sub" title="Buildings closer than this are merged into one block (separate polygons that touch can trap a drone between them)">Merge <input type="number" id="dp-gap" min="0" max="10" step="0.5" value="2" /> m</label>
+    </div>
+    <div class="sp-sub" id="dp-replace"></div>
+    <div class="sp-row">
+      <button id="dp-confirm" class="primary">Confirm</button>
+      <button id="dp-cancel">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Snap to LiDAR: the true outline of what a hand-drawn rectangle was
+       traced around, allowing for the imagery's lean. -->
+  <div id="snap-panel" class="side-panel">
+    <div class="sp-hd">Snap to LiDAR <button class="sp-x" id="sn-close">&#10005;</button></div>
+    <div class="sp-sub" id="sn-text"></div>
+    <div class="sp-row">
+      <button id="sn-accept" class="primary">Use true outline</button>
+      <button id="sn-keep">Keep mine</button>
+    </div>
+  </div>
+
+  <div id="toast"></div>
 
   <!-- "Pick building": the fetched footprint before it is committed, and the
        per-wall readout used to choose a PLANAR inspection facade. -->
@@ -404,13 +538,36 @@ const swissCadastral = L.tileLayer(
   { maxZoom: 21, maxNativeZoom: 19,
     attribution: SWISSTOPO_ATTR + ' / cantons, CadastralWebMap' });
 
+// The LiDAR surface model's hillshade: a parallax-FREE picture. Satellite
+// tiles (Esri, SWISSIMAGE) are orthorectified on the TERRAIN, so a tall
+// building's roof is shown displaced off its footprint (SWISSIMAGE up to
+// ~0.42 m per metre of height, mostly N-S) and the building looks bigger than
+// it is. On this layer every building and tree is where it really is, which
+// is what the automatic obstacles are built from — so they should line up.
+// Native zoom 18 (Leaflet overzooms beyond). Base layer AND overlay.
+const RELIEF_URL = 'https://wmts.geo.admin.ch/1.0.0/'
+  + 'ch.swisstopo.swisssurface3d-reliefschattierung-multidirektional/'
+  + 'default/current/3857/{z}/{x}/{y}.png';
+const RELIEF_ATTR = SWISSTOPO_ATTR + ' swissSURFACE3D relief';
+const swissRelief = L.tileLayer(RELIEF_URL,
+  { maxZoom: 21, maxNativeZoom: 18, attribution: RELIEF_ATTR });
+const reliefOverlay = L.tileLayer(RELIEF_URL,
+  { maxZoom: 21, maxNativeZoom: 18, opacity: 0.55, attribution: RELIEF_ATTR });
+
 const baseLayers = {
   'Satellite (Esri)': imagery,
   'SWISSIMAGE (swisstopo)': swissImage,
   'Cadastral (swisstopo)': swissCadastral,
+  'LiDAR relief (swisstopo, true positions)': swissRelief,
 };
-L.control.layers(baseLayers, { 'Place & road labels': labels },
-                 { collapsed: true }).addTo(map);
+const overlayLayers = { 'Place & road labels': labels,
+                        'LiDAR relief overlay': reliefOverlay };
+L.control.layers(baseLayers, overlayLayers, { collapsed: true }).addTo(map);
+// The draft (automatic map under review) is drawn in its own pane, above the
+// stored obstacles, so a click on a building always reaches the draft.
+map.createPane('draftPane');
+map.getPane('draftPane').style.zIndex = 450;
+const draftRenderer = L.canvas({ padding: 0.5, pane: 'draftPane' });
 
 // Remember the basemap across reloads — the operator picks one to suit the
 // site, and having it reset to satellite on every refresh is a nuisance.
@@ -425,10 +582,24 @@ try {
 map.on('baselayerchange', (e) => {
   try { localStorage.setItem(BASEMAP_KEY, e.name); } catch (err) { /* ignore */ }
 });
+// The relief overlay's on/off and opacity are remembered the same way.
+const RELIEF_KEY = 'lis_swarm_relief_overlay';
+try {
+  const saved = JSON.parse(localStorage.getItem(RELIEF_KEY) || 'null');
+  if (saved && Number.isFinite(saved.opacity)) reliefOverlay.setOpacity(saved.opacity);
+  if (saved && saved.on) reliefOverlay.addTo(map);
+} catch (e) { /* ignore */ }
+function saveRelief() {
+  try {
+    localStorage.setItem(RELIEF_KEY, JSON.stringify(
+      { on: map.hasLayer(reliefOverlay), opacity: reliefOverlay.options.opacity }));
+  } catch (e) { /* ignore */ }
+}
+map.on('overlayadd overlayremove', (e) => { if (e.layer === reliefOverlay) saveRelief(); });
 
 const linesLayer = L.layerGroup().addTo(map);
-// Obstacles + geofence as echoed back from the controller (meta.obstacles /
-// meta.geofence) — rebuilt each render outside the shapesPendingUntil window.
+// Obstacles, facades + geofence from the GUI server's store (/shapes) —
+// rebuilt only when the file's sha changes (renderShapes).
 const shapesLayer = L.layerGroup().addTo(map);
 // facade id -> its polyline, rebuilt on every shapes redraw. Lets the scene-plane
 // chip point at the wall the stitcher actually chose: with the auto-pick there is
@@ -447,6 +618,176 @@ function highlightFacade(id) {
   highlightedFacade = now ? id : null;
 }
 const markers = {};   // id -> L.marker
+
+// ---- shapes: obstacles, facades, geofence ----
+// One canvas renderer for every shape: hundreds of building polygons draw and
+// pan far more cheaply on a canvas than as SVG nodes, and popups still work.
+const shapesRenderer = L.canvas({ padding: 0.5 });
+let renderedShapesSha;        // sha of the doc on screen (undefined = none yet)
+let shapesFetch = null;       // in-flight /shapes request
+let shapesDoc = { obstacles: [], facades: [], geofence: null, surveys: [] };
+let obstacleById = {};
+let lastShapesNotice = null;
+let lastRefusalShown = null;
+let shapesBlocksStart = false;
+let draftOpen = false;        // an auto-map draft awaits Confirm/Cancel
+
+let toastTimer = null;
+function toast(text, isErr, ms) {
+  const t = document.getElementById('toast');
+  t.textContent = text;
+  t.className = 'on' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; }, ms || 5000);
+}
+
+// Height above ground -> outline colour for automatic-map buildings (a blue
+// to violet ramp: no red, so "tall" never reads as "error"). Unknown height =
+// red dashed, because unknown is treated as an infinite column.
+const HEIGHT_BANDS = [[5, '#7cd6ff', '< 5 m'], [15, '#3f8cff', '5–15 m'],
+                      [30, '#8a5cff', '15–30 m'], [Infinity, '#d05cff', '> 30 m']];
+function heightColor(h) {
+  if (!Number.isFinite(h)) return '#f85149';
+  for (const [lim, col] of HEIGHT_BANDS) if (h < lim) return col;
+  return '#d05cff';
+}
+function heightLegendHtml() {
+  return HEIGHT_BANDS.map(([, c, l]) => `<span><i style="background:${c}"></i>${l}</span>`)
+    .join('') + '<span><i style="background:#f85149"></i>height unknown</span>';
+}
+
+function obstacleStyle(ob) {
+  if (ob.origin === 'auto') {
+    const known = Number.isFinite(ob.height_m);
+    const c = heightColor(ob.height_m);
+    return { color: c, weight: 2, fillColor: c, fillOpacity: 0.16,
+             dashArray: known ? null : '6 4', renderer: shapesRenderer };
+  }
+  return { color: '#3fc0ff', weight: 2, fillColor: '#3fc0ff', fillOpacity: 0.18,
+           renderer: shapesRenderer };
+}
+
+function obstaclePopupHtml(ob) {
+  const isAuto = ob.origin === 'auto';
+  const isPoly = ob.kind === 'poly';
+  const name = ob.label ? esc(ob.label) : (isAuto ? 'Building block' : 'Obstacle');
+  let h = `<div class="obstacle-popup"><b>${name}</b> `
+        + `<span style="color:var(--muted)">#${Number(ob.id)}</span>`;
+  if (Number.isFinite(ob.height_m)) {
+    h += `<div class="op-meta">${ob.height_m.toFixed(1)} m above ground`
+       + (Number.isFinite(ob.top_amsl_m) ? ` · top ${ob.top_amsl_m.toFixed(1)} m a.s.l.` : '')
+       + '</div>';
+  } else if (isAuto) {
+    h += '<div class="op-warn">Height unknown (not in the LiDAR) — kept as a full column</div>';
+  }
+  const bits = [];
+  if (ob.source) bits.push(esc(ob.source));
+  if (Number.isFinite(ob.lidar_year)) bits.push('LiDAR ' + ob.lidar_year);
+  if (Number.isFinite(ob.parts) && ob.parts > 1) bits.push(ob.parts + ' buildings merged');
+  if (Array.isArray(ob.egids) && ob.egids.length) {
+    bits.push('EGID ' + ob.egids.slice(0, 3).join(', ')
+              + (ob.egids.length > 3 ? ` +${ob.egids.length - 3}` : ''));
+  }
+  if (Number.isFinite(ob.aligned_m) && ob.aligned_m > 0) {
+    bits.push(`outline shifted ${ob.aligned_m.toFixed(1)} m onto the LiDAR`);
+  }
+  if (bits.length) h += `<div class="op-meta">${bits.join(' · ')}</div>`;
+  if (isAuto && ob.survey && automapAvailable) {
+    h += `<button class="op-act" onclick="editSurvey('${esc(ob.survey)}')">Edit buildings</button>`;
+  }
+  if (!isAuto && !isPoly && automapAvailable) {
+    h += `<button class="op-act" onclick="snapObstacle(${Number(ob.id)})"`
+       + ` title="Find the structure this rectangle was traced around in the LiDAR, allowing for the imagery's lean, and offer its true outline">Snap to LiDAR</button>`;
+  }
+  const n = isAuto && Number.isFinite(ob.parts) ? ob.parts : 1;
+  h += `<button onclick="deleteObstacle(${Number(ob.id)}, ${n})">Remove</button></div>`;
+  return h;
+}
+
+// Rebuild every shape from one /shapes document. Called only when the sha
+// changes, so this is the ONLY place shapes are (re)drawn.
+function renderShapes(doc) {
+  shapesDoc = doc;
+  renderedShapesSha = doc.sha;
+  shapesLayer.clearLayers();
+  if (tempRect && drawMode !== 'obstacle') { map.removeLayer(tempRect); tempRect = null; }
+  obstacleById = {};
+  let nAuto = 0;
+  for (const ob of (Array.isArray(doc.obstacles) ? doc.obstacles : [])) {
+    obstacleById[ob.id] = ob;
+    if (ob.origin === 'auto') nAuto++;
+    // kind 'poly' = a real footprint; it also carries lat_min/max as a bbox
+    // for readers that predate polygons, so draw the ring when present and
+    // fall back to the rectangle.
+    const isPoly = ob.kind === 'poly' && Array.isArray(ob.vertices)
+                   && ob.vertices.length >= 3;
+    const style = obstacleStyle(ob);
+    const r = isPoly
+      ? L.polygon(ob.vertices, style)
+      : L.rectangle([[ob.lat_min, ob.lon_min], [ob.lat_max, ob.lon_max]], style);
+    r.bindPopup(() => obstaclePopupHtml(ob));
+    shapesLayer.addLayer(r);
+  }
+  // Inspection facades: one wall of a footprint, kept for PLANAR. Amber so
+  // they read as a different kind of thing from the keep-out shapes — a
+  // facade repels nothing, it only defines the stitcher's scene plane.
+  facadeLines = {};
+  const keepHighlight = highlightedFacade;
+  highlightedFacade = null;
+  for (const fa of (Array.isArray(doc.facades) ? doc.facades : [])) {
+    if (!Array.isArray(fa.p1) || !Array.isArray(fa.p2)) continue;
+    const geom = edgeBearing(fa.p1, fa.p2);
+    const line = L.polyline([fa.p1, fa.p2],
+      { color: '#ffd23f', weight: 5, opacity: 0.9, renderer: shapesRenderer });
+    // Kept by id so highlightFacade can pick out the one the stitcher chose.
+    facadeLines[Number(fa.id)] = line;
+    const coords = `${fa.p1[0].toFixed(6)},${fa.p1[1].toFixed(6)},`
+                 + `${fa.p2[0].toFixed(6)},${fa.p2[1].toFixed(6)}`;
+    line.bindPopup(
+      `<div class="facade-popup"><b>Facade ${Number(fa.id)}</b>` +
+      (fa.label ? ` — ${esc(fa.label)}` : '') +
+      `<br><span style="color:var(--muted)">bearing ${geom.deg.toFixed(1)}°, ` +
+      `${geom.len.toFixed(1)} m</span>` +
+      `<code>--set-plane-from-facade ${Number(fa.id)}</code>` +
+      `<code>--set-plane-from-line ${coords}</code>` +
+      `<button onclick="deleteFacade(${Number(fa.id)})">Delete</button></div>`);
+    shapesLayer.addLayer(line);
+  }
+  highlightFacade(keepHighlight);
+  if (Array.isArray(doc.geofence) && doc.geofence.length >= 3) {
+    shapesLayer.addLayer(L.polygon(doc.geofence,
+      { color: '#f85149', weight: 4, dashArray: '8 5', fillColor: '#f85149',
+        fillOpacity: 0.04, interactive: false, renderer: shapesRenderer }));
+  }
+  const nObs = (doc.obstacles || []).length;
+  document.getElementById('op-counts').textContent =
+    `${nObs} obstacle${nObs === 1 ? '' : 's'}` + (nAuto ? ` (${nAuto} auto)` : '')
+    + ((doc.facades || []).length ? ` · ${doc.facades.length} facade(s)` : '')
+    + (doc.geofence ? ' · fence' : '');
+}
+
+async function fetchShapes() {
+  if (shapesFetch) return shapesFetch;
+  shapesFetch = (async () => {
+    try {
+      const r = await fetch('/shapes', { cache: 'no-store' });
+      const doc = await r.json();
+      if (doc && doc.ok) renderShapes(doc);
+      else if (doc && doc.error) toast(doc.error, true);
+    } catch (e) { /* retried on the next poll */ }
+    finally { shapesFetch = null; }
+  })();
+  return shapesFetch;
+}
+
+// A shape edit, with its reply READ (they used to fail silently): shows the
+// rejection, and redraws as soon as the server has saved.
+async function shapeEdit(payload) {
+  const res = await postCommandJson(payload);
+  if (!res || !res.ok) toast((res && res.error) || 'rejected', true);
+  fetchShapes();
+  return res;
+}
 
 // ---- helpers ----
 // Escape before interpolating into a popup's HTML string. Building labels and
@@ -838,65 +1179,41 @@ function render(data) {
   }
 
   // ----- obstacles + geofence -----
-  // Served by the GUI server's own store (data.shapes — seeded from
-  // shapes.json, so they show with no controller running; synced from a live
-  // controller's echo otherwise). Redraw is skipped during the short window
-  // after a local edit so the 200 ms poll doesn't wipe an in-flight shape
-  // (same pattern as headingPendingUntil above).
-  const shapeSrc = data.shapes || meta;
-  if (Date.now() > shapesPendingUntil) {
-    shapesLayer.clearLayers();
-    if (tempRect && drawMode !== 'obstacle') { map.removeLayer(tempRect); tempRect = null; }
-    for (const ob of (Array.isArray(shapeSrc.obstacles) ? shapeSrc.obstacles : [])) {
-      // kind 'poly' = a real building footprint (from "Pick building"); it
-      // also carries lat_min/max as a bbox for readers that predate polygons,
-      // so draw the ring when present and fall back to the rectangle.
-      const isPoly = ob.kind === 'poly' && Array.isArray(ob.vertices)
-                     && ob.vertices.length >= 3;
-      const style = { color: '#3fc0ff', weight: 2, fillColor: '#3fc0ff',
-                      fillOpacity: 0.18 };
-      const r = isPoly
-        ? L.polygon(ob.vertices, style)
-        : L.rectangle([[ob.lat_min, ob.lon_min], [ob.lat_max, ob.lon_max]], style);
-      const name = isPoly && ob.label
-        ? `${esc(ob.label)} <span style="color:var(--muted)">#${Number(ob.id)}</span>`
-        : `Obstacle ${Number(ob.id)}`;
-      r.bindPopup(
-        `<div class="obstacle-popup"><b>${name}</b>` +
-        (isPoly && ob.source ? `<br><span style="color:var(--muted)">${esc(ob.source)}</span>` : '') +
-        `<br><button onclick="deleteObstacle(${Number(ob.id)})">Delete</button></div>`);
-      shapesLayer.addLayer(r);
-    }
-    // Inspection facades: one wall of a footprint, kept for PLANAR. Amber so
-    // they read as a different kind of thing from the cyan keep-out shapes —
-    // a facade repels nothing, it only defines the stitcher's scene plane.
-    // Rebuilt every redraw, so the id->line index is rebuilt with them.
-    facadeLines = {};
-    for (const fa of (Array.isArray(shapeSrc.facades) ? shapeSrc.facades : [])) {
-      if (!Array.isArray(fa.p1) || !Array.isArray(fa.p2)) continue;
-      const geom = edgeBearing(fa.p1, fa.p2);
-      const line = L.polyline([fa.p1, fa.p2],
-        { color: '#ffd23f', weight: 5, opacity: 0.9 });
-      // Kept by id so highlightFacade can pick out the one the stitcher chose.
-      facadeLines[Number(fa.id)] = line;
-      const coords = `${fa.p1[0].toFixed(6)},${fa.p1[1].toFixed(6)},`
-                   + `${fa.p2[0].toFixed(6)},${fa.p2[1].toFixed(6)}`;
-      line.bindPopup(
-        `<div class="facade-popup"><b>Facade ${Number(fa.id)}</b>` +
-        (fa.label ? ` — ${esc(fa.label)}` : '') +
-        `<br><span style="color:var(--muted)">bearing ${geom.deg.toFixed(1)}°, ` +
-        `${geom.len.toFixed(1)} m</span>` +
-        `<code>--set-plane-from-facade ${Number(fa.id)}</code>` +
-        `<code>--set-plane-from-line ${coords}</code>` +
-        `<button onclick="deleteFacade(${Number(fa.id)})">Delete</button></div>`);
-      shapesLayer.addLayer(line);
-    }
-    if (Array.isArray(shapeSrc.geofence) && shapeSrc.geofence.length >= 3) {
-      shapesLayer.addLayer(L.polygon(shapeSrc.geofence,
-        { color: '#f85149', weight: 4, dashArray: '8 5',
-          fillColor: '#f85149', fillOpacity: 0.04 }));
-    }
+  // Drawn ONCE per change, not per poll: the server reports the sha of
+  // shapes.json on every /telemetry, and the geometry is fetched from /shapes
+  // only when that sha moved (renderShapes below). Rebuilding every shape at
+  // 5 Hz used to close popups under the cursor and does not scale to an
+  // automatically built map of hundreds of buildings.
+  if (data.shapes_sha !== undefined && data.shapes_sha !== renderedShapesSha) {
+    fetchShapes();
   }
+  if (data.shapes_notice && data.shapes_notice !== lastShapesNotice) {
+    lastShapesNotice = data.shapes_notice;
+    toast(data.shapes_notice, true, 12000);
+  }
+  // Is the controller flying exactly what this map shows? (ControllerSync in
+  // swarm_gui.py compares the controller's published sha with the file's.)
+  const ss = data.shapes_sync || { state: 'none' };
+  const shChip = document.getElementById('shapes-chip');
+  shapesBlocksStart = false;
+  const SYNC_TEXT = {
+    syncing:     ['shapes-wait', 'Obstacles syncing…'],
+    out_of_sync: ['shapes-bad', 'CONTROLLER NOT ON THIS OBSTACLE MAP'],
+    error:       ['shapes-bad', 'Controller: shapes.json error — Start refused'],
+    other_file:  ['shapes-bad', 'Controller reads a different shapes file'],
+    old:         ['shapes-bad', 'Controller too old for obstacle sync — restart it'],
+  };
+  if (SYNC_TEXT[ss.state]) {
+    shChip.style.display = '';
+    shChip.className = 'chip ' + SYNC_TEXT[ss.state][0];
+    shChip.textContent = SYNC_TEXT[ss.state][1];
+    shChip.title = ss.error || ss.path
+      || (ss.controller_sha ? `map ${ss.sha} · controller ${ss.controller_sha}` : '');
+    shapesBlocksStart = ['out_of_sync', 'error', 'other_file', 'old'].includes(ss.state);
+  } else {
+    shChip.style.display = 'none';
+  }
+  automapStatus(data.automap || null, !!meta.swarming);
 
   // ----- gimbal slider seeding -----
   // Reflect the controller's live gimbal pitch until the operator drags the
@@ -938,12 +1255,32 @@ function render(data) {
   }
   // Grey out the button for the state we're already in: Start is dead while
   // swarming, Stop is dead while held (and until Start is first pressed).
-  // Start is also dead with no joystick feed (the controller would refuse).
-  bStart.disabled = swarming || joyLost;
+  // Start is also dead with no joystick feed (the controller would refuse),
+  // while the controller is not flying this obstacle map, and while an
+  // obstacle-map draft is waiting for Confirm/Cancel.
+  bStart.disabled = swarming || joyLost || shapesBlocksStart || draftOpen;
   bStart.title = joyLost
     ? 'No joystick input — start readController.py / reconnect the controller'
+    : shapesBlocksStart ? 'The controller is not flying the obstacles shown — see the red chip'
+    : draftOpen ? 'Confirm or cancel the obstacle-map draft first'
     : 'Start sending swarming commands (arms Virtual Stick)';
   bStop.disabled = !swarming;
+  // Why the last Start was refused (any gate), for 30 s.
+  const rf = meta.start_refused;
+  const rfChip = document.getElementById('refused-chip');
+  if (rf && rf.reason && Number.isFinite(rf.t) && feedLive
+      && (data.server_time - rf.t) < 30) {
+    rfChip.style.display = '';
+    rfChip.className = 'chip shapes-bad';
+    rfChip.textContent = 'START REFUSED';
+    rfChip.title = rf.reason;
+    if (rf.t !== lastRefusalShown) {
+      lastRefusalShown = rf.t;
+      toast('Start refused: ' + rf.reason, true, 10000);
+    }
+  } else {
+    rfChip.style.display = 'none';
+  }
 
   // ----- rotation check (open-loop actuation probe) -----
   const rc = meta.rotation_check || null;
@@ -1161,7 +1498,19 @@ async function postCommandJson(payload) {
     return { ok: false, error: 'GUI server unreachable' };
   }
 }
-document.getElementById('btn-start').addEventListener('click', () => postCommand({ action: 'start' }));
+// Start carries the sha of the obstacle map ON SCREEN: the server refuses if
+// the store moved on since (the map then refreshes), and the controller
+// refuses if the file it flies is not that one either. Refusals come back as
+// a toast instead of a button that silently re-enables.
+document.getElementById('btn-start').addEventListener('click', async () => {
+  const res = await postCommandJson({
+    action: 'start',
+    shapes_sha: renderedShapesSha === undefined ? null : renderedShapesSha });
+  if (!res || !res.ok) {
+    toast('Start refused: ' + ((res && res.error) || 'no reply'), true, 9000);
+    fetchShapes();
+  }
+});
 document.getElementById('btn-stop').addEventListener('click', () => postCommand({ action: 'stop' }));
 document.getElementById('btn-rotcheck').addEventListener('click', () => postCommand({ action: 'rotation_check' }));
 
@@ -1262,9 +1611,9 @@ document.getElementById('btn-epfl').addEventListener('click', () => {
 // ---- obstacle / geofence drawing ----
 // One mode at a time: 'obstacle' = click-drag a rectangle, 'fence' = click
 // polygon vertices then double-click / Finish. Map panning (and double-click
-// zoom in fence mode) is disabled while drawing; Escape cancels. Confirmed
-// shapes come back from the controller via meta.obstacles / meta.geofence and
-// are drawn in render() — the temp layers here are just live feedback.
+// zoom in fence mode) is disabled while drawing; Escape cancels. Each edit is
+// saved by the GUI server (shapes.json's only writer) and drawn by
+// renderShapes() — the temp layers here are just live feedback.
 const btnPickBuilding   = document.getElementById('btn-pick-building');
 const btnAddObstacle    = document.getElementById('btn-add-obstacle');
 const btnClearObstacles = document.getElementById('btn-clear-obstacles');
@@ -1273,12 +1622,21 @@ const btnAddFence       = document.getElementById('btn-add-fence');
 const btnFinishFence    = document.getElementById('btn-finish-fence');
 const btnClearFence     = document.getElementById('btn-clear-fence');
 
-let drawMode = null;          // null | 'obstacle' | 'fence' | 'building'
+let drawMode = null;          // null | 'obstacle' | 'fence' | 'building' | 'area'
 let dragStart = null, tempRect = null;
 let fenceVerts = [], tempFence = null, tempFenceDots = [];
-let shapesPendingUntil = 0;   // debounce for render()'s shape redraw
 
-function setShapesPending() { shapesPendingUntil = Date.now() + 1500; }
+// The Obstacles panel (every map-editing tool lives in it).
+const obsPanel = document.getElementById('obs-panel');
+function setObsPanel(on) {
+  obsPanel.classList.toggle('on', on);
+  document.body.classList.toggle('op-open', on);
+  document.getElementById('btn-obstacles').classList.toggle('armed', on);
+}
+document.getElementById('btn-obstacles').addEventListener('click',
+  () => setObsPanel(!obsPanel.classList.contains('on')));
+document.getElementById('op-close').addEventListener('click',
+  () => setObsPanel(false));
 
 function enterMode(mode) {
   exitMode();
@@ -1295,12 +1653,16 @@ function enterMode(mode) {
   btn.classList.add('armed');
   if (mode === 'fence') btnFinishFence.style.display = '';
   if (mode === 'building') showBuildingPanel('Click a building', '',
-    'Outlines come from OpenStreetMap. Cross-check one against the ' +
-    'Cadastral (swisstopo) basemap before flying a facade against it.', false);
+    'Outlines come from the Swiss cadastral survey (true ground walls), or ' +
+    'OpenStreetMap where the survey is unreachable — then cross-check against ' +
+    'the Cadastral (swisstopo) basemap before flying a facade against it.', false);
+  if (mode === 'obstacle') toast('Drag a rectangle. Imagery leans tall buildings '
+    + 'off their footprint: trace the base of the walls, or use Snap to LiDAR '
+    + 'in the rectangle’s popup afterwards.', false, 7000);
 }
 
 // keepRect: a just-submitted obstacle keeps its temp rectangle on screen
-// until the controller echoes it back (render() removes it then).
+// until the saved shapes are redrawn (renderShapes removes it then).
 function exitMode(keepRect) {
   drawMode = null;
   map.dragging.enable();
@@ -1325,12 +1687,31 @@ btnAddFence.addEventListener('click', () =>
   drawMode === 'fence' ? exitMode() : enterMode('fence'));
 btnPickBuilding.addEventListener('click', () =>
   drawMode === 'building' ? exitMode() : enterMode('building'));
-btnClearObstacles.addEventListener('click', () =>
-  postCommand({ action: 'clear_obstacles' }));
-btnClearFacades.addEventListener('click', () =>
-  postCommand({ action: 'clear_facades' }));
-btnClearFence.addEventListener('click', () =>
-  postCommand({ action: 'clear_geofence' }));
+// Scoped clears, each confirmed with the count it will delete ("Clear
+// obstacles" used to wipe everything, hand-drawn and automatic alike, on one
+// unconfirmed click).
+function clearObstacles(origin) {
+  const obs = shapesDoc.obstacles || [];
+  const hit = obs.filter(o => origin === null ? true
+    : origin === 'auto' ? o.origin === 'auto' : o.origin !== 'auto');
+  if (!hit.length) { toast('Nothing to clear'); return; }
+  const what = origin === null ? 'ALL ' + hit.length + ' obstacles'
+             : `${hit.length} ${origin === 'auto' ? 'automatic-map' : 'hand-drawn/picked'} obstacle(s)`;
+  if (!confirm('Delete ' + what + '?')) return;
+  shapeEdit({ action: 'clear_obstacles', origin: origin, base_sha: renderedShapesSha });
+}
+btnClearObstacles.addEventListener('click', () => clearObstacles(null));
+document.getElementById('btn-clear-auto').addEventListener('click', () => clearObstacles('auto'));
+document.getElementById('btn-clear-manual').addEventListener('click', () => clearObstacles('manual'));
+btnClearFacades.addEventListener('click', () => {
+  const n = (shapesDoc.facades || []).length;
+  if (!n) { toast('No facades'); return; }
+  if (confirm('Delete all ' + n + ' facade(s)?')) shapeEdit({ action: 'clear_facades' });
+});
+btnClearFence.addEventListener('click', () => {
+  if (!shapesDoc.geofence) { toast('No geofence'); return; }
+  if (confirm('Remove the geofence?')) shapeEdit({ action: 'clear_geofence' });
+});
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && drawMode) exitMode();
 });
@@ -1436,16 +1817,20 @@ function drawBuildingPreview(fp) {
     previewEdges.push(line);
   }
 
-  bpAdd.style.display = '';
+  bpAdd.style.display = fp.covered_by != null ? 'none' : '';
   buildingPanel.classList.remove('err');
   bpTitle.textContent = fp.label || 'building';
+  const m = fp.meta || {};
   bpSub.textContent = (fp.source || '') + ' · ' + fp.vertices.length
                     + ' walls · ' + (fp.area_m2 || 0) + ' m²'
+                    + (Number.isFinite(m.height_m) ? ` · ${m.height_m.toFixed(1)} m tall (LiDAR ${m.lidar_year || ''})` : '')
                     + (fp.cached ? ' · cached' : '');
-  bpHint.textContent = fp.note
-    ? fp.note
-    : 'Click a wall to keep it as an inspection facade, or Add obstacle to '
-      + 'take the outline only.';
+  bpHint.textContent = (fp.note ? fp.note + ' — ' : '')
+    + (fp.covered_by != null
+      ? `Already covered by obstacle #${fp.covered_by}: click a wall to keep a `
+        + 'facade against it (no duplicate obstacle is added).'
+      : 'Click a wall to keep it as an inspection facade, or Add obstacle to '
+        + 'take the outline only.');
 }
 
 // Commit the footprint as a polygon obstacle. Returns its server-assigned id
@@ -1453,10 +1838,17 @@ function drawBuildingPreview(fp) {
 async function commitFootprint() {
   if (pickedObstacleId !== null) return pickedObstacleId;
   if (!pickedFootprint) return null;
-  const res = await postCommandJson({
+  // Already covered by an obstacle (typically a block of the automatic map):
+  // keep THAT id — stacking a second obstacle on the same building would
+  // double the repulsion near its walls.
+  if (pickedFootprint.covered_by != null) {
+    pickedObstacleId = pickedFootprint.covered_by;
+    return pickedObstacleId;
+  }
+  const res = await shapeEdit({
     action: 'add_building', vertices: pickedFootprint.vertices,
-    label: pickedFootprint.label, source: pickedFootprint.source });
-  setShapesPending();
+    label: pickedFootprint.label, source: pickedFootprint.source,
+    meta: pickedFootprint.meta || null });
   if (!res || !res.ok) {
     showBuildingPanel('Rejected', '',
       (res && res.error) || 'the server would not store that outline', true);
@@ -1472,10 +1864,9 @@ async function keepFacade(idx, a, b, geom) {
   const obId = await commitFootprint();
   if (obId === null) return;
   const label = (pickedFootprint.label || 'building') + ' wall ' + (idx + 1);
-  const res = await postCommandJson({
+  const res = await shapeEdit({
     action: 'add_facade', obstacle_id: obId, p1: a, p2: b, label: label,
     source: (pickedFootprint.source || '') + '#edge' + idx });
-  setShapesPending();
   if (!res || !res.ok) {
     showBuildingPanel('Facade rejected', '',
       (res && res.error) || 'those two points are not a wall', true);
@@ -1518,10 +1909,9 @@ map.on('mouseup', (e) => {
     if (tempRect) { map.removeLayer(tempRect); tempRect = null; }
     return;
   }
-  postCommand({ action: 'add_obstacle',
-                lat1: a.lat, lon1: a.lng, lat2: b.lat, lon2: b.lng });
-  setShapesPending();   // temp rect stays until the meta echo replaces it
-  exitMode(true);
+  exitMode(true);       // the temp rect stays until the redraw replaces it
+  shapeEdit({ action: 'add_obstacle',
+              lat1: a.lat, lon1: a.lng, lat2: b.lat, lon2: b.lng });
 });
 
 // Fence: click vertices; double-click or the Finish button closes it.
@@ -1547,20 +1937,23 @@ btnFinishFence.addEventListener('click', finishFence);
 
 function finishFence() {
   if (drawMode !== 'fence' || fenceVerts.length < 3) return;  // need a triangle
-  postCommand({ action: 'set_geofence',
-                vertices: fenceVerts.map(p => [p.lat, p.lng]) });
-  setShapesPending();
+  const verts = fenceVerts.map(p => [p.lat, p.lng]);
   exitMode();
+  shapeEdit({ action: 'set_geofence', vertices: verts }).then((res) => {
+    if (res && res.ok) automapFenceSet();
+  });
 }
 
-// Obstacle-popup Delete button (popup HTML is a string, so this is global).
-window.deleteObstacle = function (id) {
-  postCommand({ action: 'delete_obstacle', id: id });
-  map.closePopup();   // the echo removes the rectangle on the next poll
+// Popup buttons (popup HTML is a string, so these are global).
+window.deleteObstacle = function (id, parts) {
+  if (parts > 1 && !confirm(`This block merges ${parts} buildings. Remove all of `
+      + 'them? (Use "Edit buildings" to drop single buildings instead.)')) return;
+  map.closePopup();
+  shapeEdit({ action: 'delete_obstacle', id: id });
 };
 window.deleteFacade = function (id) {
-  postCommand({ action: 'delete_facade', id: id });
   map.closePopup();
+  shapeEdit({ action: 'delete_facade', id: id });
 };
 
 // ---- cohesion-force plot (port of Unity TuneOlfatiSaber.cs) ----
@@ -1726,10 +2119,290 @@ function renderCohesionPlot(o, drefM, placed) {
   sub.textContent = `d_ref ${drefPhys.toFixed(1)} m · ${pairCount} pair${pairCount === 1 ? '' : 's'}`;
 }
 
+// ---- automatic obstacle map ----
+// Build once, verify, confirm. The GUI server (automap.py) prepares the data
+// in the background BEFORE the button is pressed; "Build obstacle map" opens a
+// DRAFT of every building in the geofence (or the view); the pilot clicks
+// buildings to drop/restore them; Confirm merges and saves them in one step.
+// Nothing here ever rebuilds the map on its own.
+let automapAvailable = false;
+let automapLast = null;
+let draftId = null;
+let draftPolys = {};          // bid -> {poly, b}
+const draftLayer = L.layerGroup().addTo(map);
+
+async function postJson(path, payload) {
+  try {
+    const r = await fetch(path, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}) });
+    return await r.json();
+  } catch (e) {
+    return { ok: false, error: 'GUI server unreachable' };
+  }
+}
+const pct = (f) => Number.isFinite(f) ? Math.round(100 * f) + '%' : '';
+
+function automapStatus(st, swarmingNow) {
+  automapLast = st;
+  const sec = document.getElementById('op-automap');
+  const btn = document.getElementById('btn-build-map');
+  const prep = document.getElementById('op-prep');
+  sec.style.display = st ? '' : 'none';
+  if (!st) { automapAvailable = false; return; }
+  automapAvailable = st.available === true;
+  if (st.available === false) {
+    btn.disabled = true;
+    prep.textContent = 'Unavailable: ' + (st.why || 'needs numpy + OpenCV');
+    return;
+  }
+  if (st.available !== true) {
+    btn.disabled = true;
+    prep.textContent = 'Checking for numpy + OpenCV…';
+    return;
+  }
+  const p = st.prep || {};
+  let txt;
+  if (p.build_error) txt = 'Build failed: ' + p.build_error;
+  else if (st.building) txt = `Preparing this area first: ${p.stage || '…'} ${pct(p.frac)}`;
+  else if (p.state === 'running') txt = `Preparing data in the background (${p.reason || ''}): ${p.stage || ''} ${pct(p.frac)}`;
+  else if (p.state === 'ready') txt = `Data ready for the ${p.reason || 'area'}: ${p.buildings} buildings`
+    + (p.unknown ? `, ${p.unknown} without LiDAR height` : '')
+    + (p.structures ? `, ${p.structures} LiDAR-only` : '');
+  else if (p.state === 'error') txt = 'Background preparation failed: ' + (p.error || '');
+  else txt = 'Data is prepared automatically for the geofence, the drones and the view';
+  prep.textContent = txt + (p.queued ? ` · ${p.queued} queued` : '')
+    + (st.offline ? ' · OFFLINE (cache only)' : '');
+  btn.disabled = !!st.building || !!st.draft || !!swarmingNow;
+  btn.title = swarmingNow ? 'The obstacle map is built before takeoff (swarming is armed)'
+    : 'Build the building obstacle map for the geofence (or, without one, the current view). '
+    + 'You review it as a draft — click a building to drop it — and nothing is saved until Confirm.';
+  const d = st.draft;
+  if (d && d.id !== draftId) loadDraft();
+  else if (!d && draftId) clearDraft();
+  else if (d) updateDraftCounts(d);
+}
+
+function draftStyle(b) {
+  if (!b.on) {
+    return { color: '#8b949e', weight: 1.5, dashArray: '3 4', fillColor: '#8b949e',
+             fillOpacity: 0.06, renderer: draftRenderer };
+  }
+  const known = Number.isFinite(b.height_m);
+  const c = heightColor(b.height_m);
+  const st = b.class === 'structure';
+  return { color: st ? '#ffd23f' : c, weight: st ? 3 : 2,
+           dashArray: known ? null : '6 4', fillColor: c, fillOpacity: 0.3,
+           renderer: draftRenderer };
+}
+
+function draftTooltip(b) {
+  let t = `<b>${esc(b.label || 'Building')}</b><br>`;
+  t += Number.isFinite(b.height_m)
+    ? `${b.height_m.toFixed(1)} m above ground` + (Number.isFinite(b.top_amsl_m)
+       ? ` · top ${b.top_amsl_m.toFixed(1)} m a.s.l.` : '')
+    : '<span style="color:#ff938c">no LiDAR height — full column</span>';
+  if (b.lidar_year) t += ` · LiDAR ${b.lidar_year}`;
+  for (const f of (b.flags || [])) t += `<br><span style="color:#ffd23f">⚠ ${esc(f)}</span>`;
+  t += `<br><span style="color:var(--muted)">click to ${b.on ? 'drop' : 'restore'}</span>`;
+  return t;
+}
+
+let draftLoading = false;
+async function loadDraft() {
+  if (draftLoading) return;
+  draftLoading = true;
+  let d;
+  try { d = await (await fetch('/automap/draft', { cache: 'no-store' })).json(); }
+  catch (e) { d = null; }
+  finally { draftLoading = false; }
+  if (!d || !d.ok) { clearDraft(); return; }
+  draftLayer.clearLayers();
+  draftPolys = {};
+  draftId = d.id;
+  draftOpen = true;
+  for (const b of d.buildings) {
+    // b.rings = [footprint, overhang outline...]: a MultiPolygon, not holes.
+    const poly = L.polygon(b.rings.map(r => [r]), draftStyle(b));
+    poly.bindTooltip(() => draftTooltip(b), { sticky: true });
+    poly.on('click', (e) => { L.DomEvent.stop(e); toggleDraft(b.bid); });
+    draftLayer.addLayer(poly);
+    draftPolys[b.bid] = { poly, b };
+  }
+  if (d.area && d.area.length >= 3) {
+    draftLayer.addLayer(L.polygon(d.area, { color: '#9fd8ff', weight: 1,
+      dashArray: '2 6', fill: false, interactive: false, renderer: draftRenderer }));
+  }
+  document.getElementById('dp-minh').value = d.opts.min_height_m;
+  document.getElementById('dp-buf').value = d.opts.buffer_m;
+  document.getElementById('dp-gap').value = d.opts.gap_m;
+  document.getElementById('dp-legend').innerHTML = heightLegendHtml();
+  updateDraftCounts(d);
+  document.getElementById('draft-panel').classList.add('on');
+}
+
+function clearDraft() {
+  draftLayer.clearLayers();
+  draftPolys = {};
+  draftId = null;
+  draftOpen = false;
+  document.getElementById('draft-panel').classList.remove('on');
+}
+
+function updateDraftCounts(d) {
+  document.getElementById('dp-site').textContent = d.editing ? 'editing the saved map' : '';
+  document.getElementById('dp-counts').textContent =
+    `${d.n_selected} of ${d.n} buildings kept`
+    + (d.n_unknown ? ` · ${d.n_unknown} without LiDAR height` : '')
+    + (d.n_structures ? ` · ${d.n_structures} not in the cadastre` : '')
+    + (d.n_flagged ? ` · ${d.n_flagged} flagged` : '');
+  const src = d.sources || {};
+  const yrs = Object.values(src.dsm_years || {});
+  document.getElementById('dp-replace').textContent =
+    (d.replaces ? `Confirm replaces the current automatic map (${d.replaces} obstacles). ` : '')
+    + (yrs.length ? `LiDAR ${Math.min(...yrs)}${Math.max(...yrs) !== Math.min(...yrs) ? '–' + Math.max(...yrs) : ''}` : '')
+    + (src.osm_fallback ? ' · outlines from OpenStreetMap (no cadastre here)' : ' · outlines from the cadastral survey');
+}
+
+async function toggleDraft(bid) {
+  const res = await postJson('/automap/toggle', { bid });
+  if (!res.ok) { toast(res.error || 'could not toggle', true); return; }
+  for (const [k, on] of Object.entries(res.states || {})) {
+    const e = draftPolys[k];
+    if (e) { e.b.on = on; e.poly.setStyle(draftStyle(e.b)); }
+  }
+  updateDraftCounts(res);
+}
+
+function draftOpts() {
+  return { min_height_m: Number(document.getElementById('dp-minh').value) || 0,
+           buffer_m: Number(document.getElementById('dp-buf').value),
+           gap_m: Number(document.getElementById('dp-gap').value) };
+}
+for (const id of ['dp-minh', 'dp-buf', 'dp-gap']) {
+  document.getElementById(id).addEventListener('change', async () => {
+    const res = await postJson('/automap/options', { opts: draftOpts() });
+    if (!res.ok) { toast(res.error || 'rejected', true); return; }
+    loadDraft();          // the height filter changes which buildings are kept
+  });
+}
+
+document.getElementById('btn-build-map').addEventListener('click', async () => {
+  const b = map.getBounds();
+  const res = await postJson('/automap/build',
+    { view: [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()] });
+  if (!res.ok) { toast(res.error || 'build failed', true); return; }
+  if (res.pending) toast('Preparing the data for this area first — the draft opens when it is ready.');
+  else loadDraft();
+});
+
+document.getElementById('dp-cancel').addEventListener('click', async () => {
+  await postJson('/automap/cancel', {});
+  clearDraft();
+});
+
+document.getElementById('dp-confirm').addEventListener('click', async () => {
+  const btn = document.getElementById('dp-confirm');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  const res = await postJson('/automap/confirm', { base_sha: renderedShapesSha });
+  btn.disabled = false;
+  btn.textContent = 'Confirm';
+  if (!res.ok) {
+    toast(res.error || 'confirm failed', true, 9000);
+    if (res.sha) fetchShapes();
+    return;
+  }
+  clearDraft();
+  fetchShapes();
+  toast(`Obstacle map saved: ${res.n} obstacle(s)`
+    + (res.replaced ? `, replacing ${res.replaced}` : '')
+    + ((res.flags || []).length ? ` — ${res.flags.join('; ')}` : ''), false, 8000);
+  if ((res.warnings || []).length) toast(res.warnings.join(' · '), true, 15000);
+});
+
+// Popup actions on stored obstacles.
+window.editSurvey = async function (survey) {
+  map.closePopup();
+  const res = await postJson('/automap/edit', { survey });
+  if (!res.ok) { toast(res.error || 'cannot edit', true); return; }
+  loadDraft();
+};
+
+let snapPreview = null, snapFor = null;
+function clearSnap() {
+  if (snapPreview) { map.removeLayer(snapPreview); snapPreview = null; }
+  snapFor = null;
+  document.getElementById('snap-panel').classList.remove('on');
+}
+function compass(deg) {
+  return ['north', 'north-east', 'east', 'south-east', 'south', 'south-west',
+          'west', 'north-west'][Math.round(((deg % 360) + 360) % 360 / 45) % 8];
+}
+window.snapObstacle = async function (id) {
+  map.closePopup();
+  clearSnap();
+  toast('Searching the LiDAR for what this rectangle was traced around…');
+  const res = await postJson('/automap/snap', { obstacle_id: id });
+  if (!res.ok) { toast(res.error || 'no match in the LiDAR', true, 8000); return; }
+  snapFor = id;
+  snapPreview = L.polygon(res.outline, { color: '#3fb950', weight: 3, dashArray: '6 4',
+    fillColor: '#3fb950', fillOpacity: 0.15, interactive: false }).addTo(map);
+  const ln = res.lean || {};
+  document.getElementById('sn-text').innerHTML =
+    `<b>${esc(res.label || 'Structure')}</b>`
+    + (Number.isFinite(res.height_m) ? `, ${res.height_m.toFixed(1)} m tall` : '')
+    + (res.lidar_year ? ` (LiDAR ${res.lidar_year})` : '') + '.<br>'
+    + (Number.isFinite(ln.shift_m) && ln.shift_m >= 0.5
+      ? `Your rectangle sits ${ln.shift_m.toFixed(1)} m ${compass(ln.bearing_deg)} of it`
+        + (Number.isFinite(ln.m_per_m) ? ` — the imagery leans ≈ ${ln.m_per_m.toFixed(2)} m per metre of height there` : '')
+        + '.'
+      : 'Your rectangle was already on it.')
+    + `<br>Overlap ${Math.round(100 * (res.iou || 0))}%. The green outline (true position + 0.5 m) replaces your rectangle.`;
+  document.getElementById('snap-panel').classList.add('on');
+};
+document.getElementById('sn-accept').addEventListener('click', async () => {
+  if (snapFor === null) return;
+  const res = await postJson('/automap/snap_accept',
+    { obstacle_id: snapFor, base_sha: renderedShapesSha });
+  if (!res.ok) toast(res.error || 'could not replace', true);
+  clearSnap();
+  fetchShapes();
+});
+document.getElementById('sn-keep').addEventListener('click', clearSnap);
+document.getElementById('sn-close').addEventListener('click', clearSnap);
+
+// Background preparation triggers from the page: the geofence when it is
+// set, and the view once it has been idle at street zoom over Switzerland.
+// The server deduplicates (an area already prepared costs nothing).
+function automapFenceSet() {
+  if (automapAvailable) postJson('/automap/prepare', { reason: 'geofence' });
+}
+let viewPrepTimer = null;
+map.on('moveend', () => {
+  clearTimeout(viewPrepTimer);
+  viewPrepTimer = setTimeout(() => {
+    if (!automapAvailable || map.getZoom() < 17) return;
+    const c = map.getCenter();
+    if (c.lat < 45.8 || c.lat > 47.85 || c.lng < 5.9 || c.lng > 10.55) return;
+    const b = map.getBounds();
+    postJson('/automap/prepare', { reason: 'view',
+      view: [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()] });
+  }, 3000);
+});
+
+const reliefSlider = document.getElementById('relief-opacity');
+reliefSlider.value = Math.round(100 * (reliefOverlay.options.opacity || 0.55));
+reliefSlider.addEventListener('input', () => {
+  reliefOverlay.setOpacity(Number(reliefSlider.value) / 100);
+  if (!map.hasLayer(reliefOverlay)) reliefOverlay.addTo(map);
+  saveRelief();
+});
+
 // ---- poll loop ----
 async function tick() {
   try {
-    const resp = await fetch('/telemetry', { cache: 'no-store' });
+    const resp = await fetch('/telemetry?v=2', { cache: 'no-store' });
     render(await resp.json());
   } catch (e) {
     const banner = document.getElementById('banner');

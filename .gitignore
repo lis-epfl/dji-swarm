@@ -67,10 +67,18 @@ flight_logs/
 # index + a windowed copy of the flight-data CSVs)
 recordings/
 # GUI-drawn virtual obstacles / geofence / inspection facades persisted by
-# swarm_flocking.py (field-session data, recreated by drawing on the map)
+# swarm_gui.py (field-session data, recreated by drawing on the map), plus the
+# writer's backup, single-instance lock, quarantined corrupt copies and temps
 shapes.json
-# Building outlines the GUI's "Pick building" tool fetched from OSM Overpass
-# (a cache — refetched on demand, and site-specific)
+shapes.json.bak
+shapes.json.lock
+shapes.json.corrupt-*
+shapes.json.tmp-*
+# Building outlines the GUI's "Pick building" tool fetched (a cache — refetched
+# on demand, and site-specific)
 footprint_cache.json
+# swiss_geodata.py / auto_obstacles.py downloads: swisstopo LiDAR + terrain
+# tiles, cadastral footprints, prepared site indexes (~15 MB per km², capped)
+geodata_cache/
 # RC debug captures from rc-joystick/android/collect-debug.ps1 (device logs)
 rc-joystick/android/debug-logs/

@@ -69,6 +69,9 @@
 #                                     # index + the flight-data CSVs for that window only, in
 #                                     # their own folder under RecordingDir (separate from
 #                                     # flight_logs/). Auto-stops at RecordMaxSeconds.
+#   .\dji-flocking.ps1 -Offline       # the GUI's obstacle map / Pick building use cached
+#                                     # geodata only (prepare the site at the office first,
+#                                     # e.g. with .\dji-gui.ps1); config key GeodataOffline.
 #   .\dji-flocking.ps1 -Config .\my-other.psd1   # use a different config file
 #
 # If PowerShell blocks the script, either run once with:
@@ -108,6 +111,7 @@ param(
     [string]$VideoMode,
     [switch]$NoLinkScan,
     [string]$AirlinkMode,
+    [switch]$Offline,
     [string]$Config = "$PSScriptRoot\flocking.config.psd1"
 )
 
@@ -126,6 +130,7 @@ $settings = @{
     AirlinkBands = @(); AirlinkBandwidth = @(); VideoMode = ''
     LinkScan = $true; AirlinkMode = ''
     RecordingDir = 'recordings'; RecordMaxSeconds = 120.0
+    GeodataOffline = $false
 }
 
 if (-not (Test-Path $Config)) {
@@ -172,6 +177,7 @@ if ($NoIdentityCheck)                               { $settings.IdentityCheck = 
 # -NoLinkScan skips the read-only pre-flight link/interference scan for one run.
 if ($NoLinkScan)                                    { $settings.LinkScan = $false }
 if ($PSBoundParameters.ContainsKey('AirlinkMode'))  { $settings.AirlinkMode = $AirlinkMode }
+if ($PSBoundParameters.ContainsKey('Offline'))      { $settings.GeodataOffline = [bool]$Offline }
 
 $Drones       = [int]$settings.Drones
 $HttpPort     = [int]$settings.HttpPort
@@ -203,6 +209,7 @@ $LinkScan         = [bool]$settings.LinkScan
 $AirlinkMode      = "$($settings.AirlinkMode)".Trim().ToLower()
 $RecordingDir     = "$($settings.RecordingDir)".Trim()
 $RecordMaxSeconds = [double]$settings.RecordMaxSeconds
+$GeodataOffline   = [bool]$settings.GeodataOffline
 
 # Command-path mode from the DroneIPs value:
 #   @()                     -> 'auto'    (swarm_flocking.py discovers the RC IPs from
@@ -361,6 +368,12 @@ $RecordArg = ""
 if ($RecordingDir -ne 'recordings') { $RecordArg += " --recording-dir '$RecordingDir'" }
 if ($RecordMaxSeconds -ne 120.0)    { $RecordArg += " --record-max-s " + (Inv $RecordMaxSeconds) }
 
+# The GUI pane: GeodataOffline = no outbound geodata requests (swisstopo
+# LiDAR/terrain, cadastral survey, OSM) - the obstacle map and Pick building
+# then use only what is cached in geodata_cache\ (prepare the site at the
+# office). Map tiles are fetched by the browser either way.
+$GuiArgs = if ($GeodataOffline) { " --offline" } else { "" }
+
 $FlockArgs = "$SlowArg$GimbalArg$HeadingArg$PlaneArg$CvmArg$R0Arg$ScaleArg$ImageStreamArg$DroneIPsArg$IdentityArg$MinSepArg$DObsArg$R0ObsArg$CObsArg$AirlinkArg$LinkScanArg$AirlinkModeArg$RecordArg"
 
 # The readController pane sources the conda hook and activates this env
@@ -389,5 +402,5 @@ else {
         PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; python readController.py" `
       `; split-pane -H --size 0.45 --title "swarm-gui" `
         -d "$AosDir" `
-        PowerShell -NoExit -Command "python swarm_gui.py --http-port $HttpPort --open"
+        PowerShell -NoExit -Command "python swarm_gui.py --http-port $HttpPort --open$GuiArgs"
 }

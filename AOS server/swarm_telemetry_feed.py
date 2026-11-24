@@ -42,6 +42,33 @@ import time
 DEFAULT_GUI_HOST = "127.0.0.1"
 DEFAULT_GUI_PORT = 5099
 
+# One UDP datagram carries at most 65,507 bytes of payload; above that Windows
+# raises WinError 10040 and NOTHING is sent - the GUI then loses every drone,
+# not just the oversized field. Stay well under it.
+MAX_DATAGRAM_BYTES = 60000
+
+
+def fit_datagram(payload, limit=MAX_DATAGRAM_BYTES):
+    """Encode `payload`; if it is over `limit`, drop the largest meta keys
+    until it fits. Returns (bytes, [dropped keys]). Drones are never dropped:
+    losing a field from the map is a nuisance, losing the drones is blind."""
+    data = json.dumps(payload).encode("utf-8")
+    dropped = []
+    meta = payload.get("meta")
+    if len(data) <= limit or not isinstance(meta, dict):
+        return data, dropped
+    meta = dict(meta)
+    sizes = sorted(((len(json.dumps(v)), k) for k, v in meta.items()),
+                   reverse=True)
+    for _, key in sizes:
+        meta.pop(key, None)
+        dropped.append(key)
+        payload = dict(payload, meta=meta)
+        data = json.dumps(payload).encode("utf-8")
+        if len(data) <= limit:
+            break
+    return data, dropped
+
 
 class TelemetryFeedPublisher:
     """Background thread that periodically UDP-sends a telemetry snapshot."""
@@ -69,6 +96,7 @@ class TelemetryFeedPublisher:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._running = False
         self._thread = None
+        self._warned_drop = ()
 
     def _loop(self):
         while self._running:
@@ -86,7 +114,15 @@ class TelemetryFeedPublisher:
                 payload = {"t": time.time(), "drones": drones}
                 if self._meta_source:
                     payload["meta"] = self._meta_source() or {}
-                self._sock.sendto(json.dumps(payload).encode("utf-8"), self._addr)
+                data, dropped = fit_datagram(payload)
+                if dropped and tuple(dropped) != self._warned_drop:
+                    # Warn once per distinct set: a silent 10040 here used to
+                    # black the GUI out with no clue in either console.
+                    self._warned_drop = tuple(dropped)
+                    print("[gui feed] WARNING: datagram over %d B - dropped "
+                          "meta key(s) %s from the GUI feed"
+                          % (MAX_DATAGRAM_BYTES, ", ".join(dropped)))
+                self._sock.sendto(data, self._addr)
             except Exception:
                 # The GUI is non-critical to flight; never propagate.
                 pass

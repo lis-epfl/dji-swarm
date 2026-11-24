@@ -42,9 +42,12 @@ Python: `python olfati_saber.py` runs the self-check at the bottom. Must stay
 Python 3.7-compatible (the controller runs cp37).
 """
 
+import hashlib
 import json
 import math
 import os
+import threading
+import time
 
 
 # Equirectangular-projection constant for converting (lat, lon) deltas to
@@ -512,17 +515,32 @@ class ObstacleAvoidance:
 
 
 # ---------- shape validation + shapes.json persistence ----------
-# Shared by swarm_flocking.command_listener (controller) and swarm_gui.py
-# (which persists shapes even when no controller is running). File format:
+# Shared by swarm_gui.py (via shapes_sync.ShapesWriter — the ONLY writer since
+# the auto-obstacle work), swarm_flocking.py (via shapes_sync.ShapesReader —
+# reads, never writes) and clip_scene_plane.py. File format:
 #   {"version": 2,
 #    "obstacles": [
 #      {"id":1,"lat_min":..,"lat_max":..,"lon_min":..,"lon_max":..},
 #      {"id":2,"lat_min":..,"lat_max":..,"lon_min":..,"lon_max":..,
 #       "kind":"poly","vertices":[[lat,lon],...],
-#       "label":"ME D","source":"osm:way/407504253"}],
+#       "label":"ME D","source":"osm:way/407504253"},
+#      {"id":3, <bbox>, "kind":"poly", "vertices":[...], "label":"Block of 3",
+#       "source":"av+lidar", "origin":"auto", "class":"building",
+#       "height_m":21.4, "top_amsl_m":431.2, "ground_amsl_m":409.8,
+#       "height_source":"lidar", "egids":[1234, 5678], "survey":"s20261124-1",
+#       "lidar_year":2023, "buffer_m":0.5, "parts":3}],
 #    "facades": [{"id":1,"obstacle_id":2,"p1":[lat,lon],"p2":[lat,lon],
 #                 "label":"ME D south","source":"osm:way/407504253#edge3"}],
-#    "geofence": [[lat, lon], ...] | null}
+#    "geofence": [[lat, lon], ...] | null,
+#    "next_id": 4,                 # optional: ids are never reused
+#    "surveys": [{"id":"s20261124-1", ...}]}   # optional: auto-map provenance
+#
+# OBSTACLE METADATA (everything past the bbox/ring) is a per-key whitelist —
+# OBSTACLE_META below. Each key is validated on its own and a bad value drops
+# ONLY that key, never the record or the file. A MISSING height_m means
+# "unknown height = infinite vertical column", which is also what every
+# pre-metadata reader assumes, so a reader that strips the metadata degrades
+# conservatively — the same argument as the bbox contract below.
 #
 # COMPATIBILITY CONTRACT — read before touching this format. load_shapes below
 # raises on a missing lat_min/lat_max/lon_min/lon_max and its except clause
@@ -537,12 +555,24 @@ class ObstacleAvoidance:
 # branch on `kind`. Do not add a shape type that cannot state a bbox.
 
 DEFAULT_SHAPES_FILE = "shapes.json"
-MAX_OBSTACLES = 32
+# Raised from 32 when the auto-obstacle map arrived. Safe only because the 5 Hz
+# telemetry feed no longer carries geometry (a full list in one UDP datagram
+# blacked the GUI out past ~64 KB) and the controller prefilters obstacles by
+# bbox per tick (obstacles_near). Do not raise further without re-measuring
+# the controller's tick time.
+MAX_OBSTACLES = 400
 MAX_FENCE_VERTICES = 100
-# Cap on a footprint ring. OSM traces of large/ornate buildings can run to
-# hundreds of nodes; past this the per-tick edge scan stops being free and the
-# extra detail is far below the dataset's own accuracy anyway.
-MAX_POLY_VERTICES = 64
+# Auto-map provenance records kept in the file (oldest dropped first).
+MAX_SURVEYS = 50
+# Cap on a footprint ring. Raised from 64 for the automatic map: touching
+# buildings are merged into blocks (separate polygons trap a drone on the party
+# wall), and a campus-scale block - EPFL's core is ~70 cadastral buildings that
+# share walls - with its open plazas kept as keyhole holes needs a few hundred
+# vertices, or the outward simplification inflates it by metres. The per-tick
+# cost stays local: obstacles_near prefilters by bbox, so only blocks within
+# r0_obs of the swarm are ever scanned. An older reader drops a longer ring and
+# falls back to the bbox (conservative), per the contract above.
+MAX_POLY_VERTICES = 256
 MAX_FACADES = 32
 # Reject rectangles thinner than this on either axis (a stray click-drag must
 # not create an invisible sliver that still repels drones).
@@ -557,10 +587,116 @@ def finite_latlon(lat, lon):
             and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0)
 
 
-def normalize_obstacle(lat1, lon1, lat2, lon2):
+# ---- obstacle metadata whitelist ----
+# One validator per key; each returns the cleaned value or None (= drop the
+# key). Never raise out of here: load paths call this inside the per-record
+# loop, and an exception there would cost the record (or worse, see the
+# compatibility contract above).
+
+def _meta_float(lo, hi, ndigits=3):
+    def clean(v):
+        if isinstance(v, bool):
+            return None
+        x = float(v)
+        if not math.isfinite(x) or not (lo <= x <= hi):
+            return None
+        return round(x, ndigits)
+    return clean
+
+
+def _meta_int(lo, hi):
+    def clean(v):
+        if isinstance(v, bool):
+            return None
+        x = float(v)
+        if not math.isfinite(x) or x != int(x):
+            return None
+        x = int(x)
+        return x if lo <= x <= hi else None
+    return clean
+
+
+def _meta_str(maxlen, allowed=None):
+    def clean(v):
+        if not isinstance(v, str):
+            return None
+        s = v.strip()[:maxlen]
+        if not s:
+            return None
+        if allowed is not None and s not in allowed:
+            return None
+        return s
+    return clean
+
+
+def _meta_egids(v):
+    if not isinstance(v, (list, tuple)):
+        return None
+    out = []
+    for x in v[:200]:
+        if isinstance(x, bool):
+            continue
+        try:
+            i = int(x)
+        except (TypeError, ValueError):
+            continue
+        if 0 < i < 2 ** 31:
+            out.append(i)
+    return out or None
+
+
+OBSTACLE_ORIGINS = ("auto", "manual")
+
+OBSTACLE_META = {
+    "origin": _meta_str(16, OBSTACLE_ORIGINS),   # absent = manual
+    "class": _meta_str(24),                      # "building"
+    "height_m": _meta_float(0.0, 1000.0),        # absent = unknown = column
+    "top_amsl_m": _meta_float(-500.0, 6000.0),   # LN02, raw measurement
+    "ground_amsl_m": _meta_float(-500.0, 6000.0),
+    "height_source": _meta_str(24),              # "lidar" | "unknown"
+    "egids": _meta_egids,                        # federal building ids
+    "survey": _meta_str(40),                     # -> top-level surveys[].id
+    "lidar_year": _meta_int(1990, 2100),
+    "aligned_m": _meta_float(0.0, 100.0),        # OSM ring shifted onto LiDAR
+    "buffer_m": _meta_float(0.0, 20.0),
+    "parts": _meta_int(1, 100000),               # buildings merged into it
+    "simplify_m": _meta_float(0.0, 50.0),        # outward simplification eps
+}
+
+
+def clean_obstacle_meta(src):
+    """The whitelisted, validated metadata subset of `src` (a dict). A bad
+    value drops only its own key; never raises."""
+    out = {}
+    if not isinstance(src, dict):
+        return out
+    for key, clean in OBSTACLE_META.items():
+        v = src.get(key)
+        if v is None:
+            continue
+        try:
+            v = clean(v)
+        except (TypeError, ValueError, OverflowError):
+            v = None
+        if v is not None:
+            out[key] = v
+    return out
+
+
+def _label_source(rec, label, source):
+    if label:
+        rec["label"] = str(label)[:80]
+    if source:
+        rec["source"] = str(source)[:120]
+    return rec
+
+
+def normalize_obstacle(lat1, lon1, lat2, lon2, label=None, source=None,
+                       meta=None):
     """Validate two obstacle corners and return the normalized rect dict
     (WITHOUT an id — the caller assigns it), or None when rejected
-    (non-finite, out of range, or thinner than MIN_OBSTACLE_SPAN_M)."""
+    (non-finite, out of range, or thinner than MIN_OBSTACLE_SPAN_M).
+    `label`/`source`/`meta` are optional; meta goes through the whitelist."""
     try:
         lat1 = float(lat1); lon1 = float(lon1)
         lat2 = float(lat2); lon2 = float(lon2)
@@ -574,8 +710,11 @@ def normalize_obstacle(lat1, lon1, lat2, lon2):
     span_e = (lon_max - lon_min) * EARTH_M_PER_DEG * math.cos(math.radians(lat_min))
     if span_n < MIN_OBSTACLE_SPAN_M or span_e < MIN_OBSTACLE_SPAN_M:
         return None
-    return {"lat_min": lat_min, "lat_max": lat_max,
-            "lon_min": lon_min, "lon_max": lon_max}
+    rec = {"lat_min": lat_min, "lat_max": lat_max,
+           "lon_min": lon_min, "lon_max": lon_max}
+    _label_source(rec, label, source)
+    rec.update(clean_obstacle_meta(meta))
+    return rec
 
 
 def ring_area_m2(ring):
@@ -591,13 +730,14 @@ def ring_area_m2(ring):
     return abs(acc) * 0.5
 
 
-def normalize_polygon_obstacle(vertices, label=None, source=None):
+def normalize_polygon_obstacle(vertices, label=None, source=None, meta=None):
     """Validate a building-footprint ring and return the polygon-obstacle dict
     (WITHOUT an id — the caller assigns it), or None when rejected.
 
     The returned dict carries BOTH the ring and its bounding box, and the bbox
     is always recomputed here rather than taken from the caller — see the
-    compatibility contract above."""
+    compatibility contract above. `meta` (any dict, e.g. the whole record
+    being re-loaded) contributes only its OBSTACLE_META keys."""
     if not isinstance(vertices, list) or len(vertices) < 3:
         return None
     try:
@@ -617,10 +757,8 @@ def normalize_polygon_obstacle(vertices, label=None, source=None):
     ob = {"lat_min": min(v[0] for v in ring), "lat_max": max(v[0] for v in ring),
           "lon_min": min(v[1] for v in ring), "lon_max": max(v[1] for v in ring),
           "kind": "poly", "vertices": ring}
-    if label:
-        ob["label"] = str(label)[:80]
-    if source:
-        ob["source"] = str(source)[:120]
+    _label_source(ob, label, source)
+    ob.update(clean_obstacle_meta(meta))
     return ob
 
 
@@ -659,58 +797,60 @@ def validate_fence(vertices):
     return fence
 
 
-def load_shapes(path):
-    """Load (obstacles, geofence) from `path`. Missing or corrupt file is not
-    fatal — returns ([], None) with a warning so startup never breaks on it."""
-    if not os.path.isfile(path):
-        return [], None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        obstacles = []
-        for ob in data.get("obstacles") or []:
-            rec = {
-                "id": int(ob["id"]),
-                "lat_min": float(ob["lat_min"]), "lat_max": float(ob["lat_max"]),
-                "lon_min": float(ob["lon_min"]), "lon_max": float(ob["lon_max"]),
-            }
-            # v2 polygon footprint. A ring that fails to validate is DROPPED
-            # and the record stays a usable rectangle — degrade, never lose.
-            # Nothing in here may raise: a KeyError would cost the whole file,
-            # geofence included (see the except clause below).
-            if ob.get("kind") == "poly":
-                poly = normalize_polygon_obstacle(
-                    ob.get("vertices"), ob.get("label"), ob.get("source"))
-                if poly is not None:
-                    rec.update(poly)   # also re-asserts the bbox invariant
-            obstacles.append(rec)
-        fence = data.get("geofence")
-        if fence is not None:
-            fence = [[float(v[0]), float(v[1])] for v in fence]
-            if len(fence) < 3:
-                fence = None
-        return obstacles, fence
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        print("WARNING: could not load shapes file %s: %s — starting with no "
-              "obstacles/geofence" % (path, e))
-        return [], None
+# ---- strict parse / serialize / atomic write ----
+
+class ShapesError(ValueError):
+    """shapes.json is unreadable or structurally invalid. Raised by
+    parse_shapes; the legacy load_* wrappers turn it into a warning plus an
+    empty result (their historical contract), while shapes_sync's reader
+    KEEPS ITS PREVIOUS SNAPSHOT instead - a corrupt file must never silently
+    become "no obstacles, no geofence" in a flying controller."""
 
 
-def load_facades(path):
-    """Load the inspection-wall list from `path` (a v2 key, absent in v1
-    files). Kept separate from load_shapes so that function's 2-tuple return —
-    and its three call sites — stay untouched. Corrupt entries are skipped
-    individually rather than costing the list."""
-    if not os.path.isfile(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as e:
-        print("WARNING: could not load facades from %s: %s" % (path, e))
-        return []
+_BBOX_KEYS = ("lat_min", "lat_max", "lon_min", "lon_max")
+
+
+def shapes_sha(data):
+    """Short content hash of the exact file bytes (None for no file). Both
+    processes hash BYTES, never a re-serialisation - line endings and float
+    formatting would otherwise make equal content compare unequal."""
+    if data is None:
+        return None
+    return hashlib.sha1(data).hexdigest()[:16]
+
+
+def _clean_json(value, depth=0):
+    """A JSON-safe copy of `value`: non-finite floats and non-JSON types are
+    dropped, nesting is bounded. Used for free-form provenance (surveys) so a
+    NaN there can never make a save fail or the browser's JSON.parse choke."""
+    if depth > 6:
+        return None
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value[:500]
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (list, tuple)):
+        out = [_clean_json(v, depth + 1) for v in value[:2000]]
+        return [v for v in out if v is not None]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in list(value.items())[:200]:
+            cv = _clean_json(v, depth + 1)
+            if cv is not None:
+                out[str(k)[:64]] = cv
+        return out
+    return None
+
+
+def _parse_facades(items):
+    """Facades are inert for flight, so they are parsed leniently: a bad
+    entry is skipped on its own."""
     out = []
-    for fa in data.get("facades") or []:
+    for fa in items or []:
         try:
             pair = validate_facade(fa["p1"], fa["p2"])
             if pair is None:
@@ -722,33 +862,291 @@ def load_facades(path):
             continue
         for k in ("label", "source"):
             if fa.get(k):
-                rec[k] = str(fa[k])
+                rec[k] = str(fa[k])[:120]
         out.append(rec)
         if len(out) >= MAX_FACADES:
             break
     return out
 
 
-def save_shapes(path, obstacles, geofence, facades=None):
-    """Atomically persist the current shapes (tmp file + os.replace). Each
-    process calls this only from one thread (the controller's command_listener
-    / the GUI's locked shapes store); when the controller and GUI both save
-    the same edit the contents are identical, so last-writer-wins is safe.
-
-    `facades=None` means "leave whatever is on disk alone" — a read-modify-
-    write. That is what lets any caller which knows nothing about facades (a
-    pre-v2 three-argument call site) save an obstacle edit without silently
-    erasing them. Pass [] to clear them explicitly."""
-    if facades is None:
-        facades = load_facades(path)
-    tmp = path + ".tmp"
+def _parse_obstacle(ob, index):
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": 2, "obstacles": obstacles,
-                       "geofence": geofence, "facades": facades}, f, indent=2)
-        os.replace(tmp, path)
+        rec = {"id": int(ob["id"])}
+        for k in _BBOX_KEYS:
+            rec[k] = float(ob[k])
+    except (KeyError, TypeError, ValueError) as e:
+        raise ShapesError("obstacle #%d: %r" % (index, e))
+    if not (finite_latlon(rec["lat_min"], rec["lon_min"])
+            and finite_latlon(rec["lat_max"], rec["lon_max"])
+            and rec["lat_min"] <= rec["lat_max"]
+            and rec["lon_min"] <= rec["lon_max"]):
+        raise ShapesError("obstacle #%d (id %d): bad bbox" % (index, rec["id"]))
+    if ob.get("kind") == "poly":
+        # A ring that fails validation is DROPPED and the record stays a
+        # usable rectangle - degrade, never lose.
+        poly = normalize_polygon_obstacle(
+            ob.get("vertices"), ob.get("label"), ob.get("source"), ob)
+        if poly is not None:
+            rec.update(poly)          # also re-asserts the bbox invariant
+            return rec
+    _label_source(rec, ob.get("label"), ob.get("source"))
+    rec.update(clean_obstacle_meta(ob))
+    return rec
+
+
+def parse_shapes(data):
+    """bytes (or str) of a shapes file -> doc dict:
+        {"obstacles": [...], "geofence": [[lat, lon], ...] | None,
+         "facades": [...], "next_id": int | None, "surveys": [...]}
+
+    STRICT on what flight depends on - any obstacle without an int id and a
+    finite bbox, or a malformed geofence, raises ShapesError - and lenient on
+    what it does not (facades, metadata keys, surveys are cleaned per item)."""
+    if isinstance(data, bytes):
+        try:
+            data = data.decode("utf-8-sig")
+        except UnicodeDecodeError as e:
+            raise ShapesError("not UTF-8: %s" % e)
+    try:
+        raw = json.loads(data)
+    except ValueError as e:
+        raise ShapesError("not JSON: %s" % e)
+    if not isinstance(raw, dict):
+        raise ShapesError("top level is not an object")
+    items = raw.get("obstacles") or []
+    if not isinstance(items, list):
+        raise ShapesError("'obstacles' is not a list")
+    obstacles = [_parse_obstacle(ob if isinstance(ob, dict) else {}, i)
+                 for i, ob in enumerate(items)]
+    fence = raw.get("geofence")
+    if fence is not None:
+        try:
+            fence = [[float(v[0]), float(v[1])] for v in fence]
+        except (TypeError, ValueError, IndexError, KeyError) as e:
+            raise ShapesError("geofence: %r" % (e,))
+        if not all(finite_latlon(la, lo) for la, lo in fence):
+            raise ShapesError("geofence: non-finite or out-of-range vertex")
+        if len(fence) < 3:
+            fence = None
+    next_id = raw.get("next_id")
+    try:
+        next_id = int(next_id) if next_id is not None else None
+        if next_id is not None and next_id < 1:
+            next_id = None
+    except (TypeError, ValueError):
+        next_id = None
+    surveys = []
+    for s in raw.get("surveys") or []:
+        if isinstance(s, dict) and isinstance(s.get("id"), str):
+            cs = _clean_json(s)
+            if cs:
+                surveys.append(cs)
+    return {"obstacles": obstacles, "geofence": fence,
+            "facades": _parse_facades(raw.get("facades")),
+            "next_id": next_id, "surveys": surveys[-MAX_SURVEYS:]}
+
+
+def empty_shapes_doc():
+    return {"obstacles": [], "geofence": None, "facades": [],
+            "next_id": None, "surveys": []}
+
+
+def _dump(obj):
+    return json.dumps(obj, separators=(", ", ": "), allow_nan=False)
+
+
+def serialize_shapes(doc):
+    """doc -> file bytes. One record per line: readable, diffable, and far
+    smaller than indent=2 for 400 rings. allow_nan=False makes a NaN anywhere
+    fail the SAVE (loudly, ValueError) instead of producing a file that the
+    browser's JSON.parse rejects (Python's json.load would accept it)."""
+    obstacles = doc.get("obstacles") or []
+    facades = doc.get("facades") or []
+    lines = ['{"version": 2,']
+    if obstacles:
+        lines.append(' "obstacles": [')
+        lines.extend("  " + _dump(ob) + ("," if i < len(obstacles) - 1 else "")
+                     for i, ob in enumerate(obstacles))
+        lines.append(' ],')
+    else:
+        lines.append(' "obstacles": [],')
+    lines.append(' "geofence": ' + _dump(doc.get("geofence")) + ',')
+    if facades:
+        lines.append(' "facades": [')
+        lines.extend("  " + _dump(fa) + ("," if i < len(facades) - 1 else "")
+                     for i, fa in enumerate(facades))
+        lines.append(' ],')
+    else:
+        lines.append(' "facades": [],')
+    if doc.get("next_id"):
+        lines.append(' "next_id": %d,' % int(doc["next_id"]))
+    surveys = doc.get("surveys") or []
+    lines.append(' "surveys": ' + _dump(_clean_json(surveys[-MAX_SURVEYS:])))
+    lines.append('}')
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def read_file_bytes(path, retries=20, delay_s=0.025):
+    """Whole-file read with a short retry on Windows sharing violations
+    (a writer's os.replace in flight). Raises FileNotFoundError / OSError."""
+    for attempt in range(retries):
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            raise
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay_s)
+
+
+def _replace_with_retry(src, dst, retries, delay_s):
+    # On Windows, os.replace onto a file another process has open (CPython
+    # opens without FILE_SHARE_DELETE) raises PermissionError. Readers hold
+    # the file for milliseconds, so a short retry always gets through.
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay_s)
+
+
+def write_bytes_atomic(path, data, backup=True, retries=40, delay_s=0.025):
+    """Durably replace `path` with `data`; returns shapes_sha(data). RAISES
+    OSError on failure (callers that must not raise wrap it, see save_shapes).
+
+    Per-process/thread temp name (two writers can never interleave one temp
+    file), fsync before the rename (a power cut cannot leave a zero-filled
+    file - which would lose the geofence), the previous content kept as
+    `<path>.bak`, and the Windows sharing-violation retry above."""
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if backup:
+            try:
+                prev = read_file_bytes(path)
+            except OSError:
+                prev = None
+            if prev is not None and prev != data:
+                btmp = tmp + ".bak"
+                try:
+                    with open(btmp, "wb") as f:
+                        f.write(prev)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    _replace_with_retry(btmp, path + ".bak", retries, delay_s)
+                except OSError:
+                    try:
+                        os.remove(btmp)
+                    except OSError:
+                        pass          # the backup is best-effort
+        _replace_with_retry(tmp, path, retries, delay_s)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return shapes_sha(data)
+
+
+def load_shapes_doc(path):
+    """(doc, sha) from `path`. A missing file is an empty doc with sha None.
+    RAISES ShapesError (corrupt) / OSError (unreadable) - the strict entry
+    point used by shapes_sync."""
+    try:
+        data = read_file_bytes(path)
+    except FileNotFoundError:
+        return empty_shapes_doc(), None
+    return parse_shapes(data), shapes_sha(data)
+
+
+# ---- legacy wrappers (contracts unchanged: clip_scene_plane, clip_replay) ----
+
+def load_shapes(path):
+    """Load (obstacles, geofence) from `path`. Missing or corrupt file is not
+    fatal - returns ([], None) with a warning so startup never breaks on it.
+    (The flight controller does NOT use this any more: shapes_sync.ShapesReader
+    keeps its previous snapshot on a corrupt file instead.)"""
+    try:
+        doc, _ = load_shapes_doc(path)
+    except (OSError, ShapesError) as e:
+        print("WARNING: could not load shapes file %s: %s - starting with no "
+              "obstacles/geofence" % (path, e))
+        return [], None
+    return doc["obstacles"], doc["geofence"]
+
+
+def load_facades(path):
+    """Load the inspection-wall list from `path` (a v2 key, absent in v1
+    files). Corrupt entries are skipped individually rather than costing the
+    list."""
+    try:
+        data = read_file_bytes(path)
+    except FileNotFoundError:
+        return []
     except OSError as e:
+        print("WARNING: could not load facades from %s: %s" % (path, e))
+        return []
+    try:
+        raw = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as e:
+        print("WARNING: could not load facades from %s: %s" % (path, e))
+        return []
+    if not isinstance(raw, dict):
+        return []
+    return _parse_facades(raw.get("facades"))
+
+
+def save_shapes(path, obstacles, geofence, facades=None, next_id=None,
+                surveys=None):
+    """Persist the shapes; returns the sha of the bytes written, or None on
+    failure (warning printed - the historical non-raising contract).
+
+    `facades=None` means "leave whatever is on disk alone" - a read-modify-
+    write that lets a caller which knows nothing about facades save an
+    obstacle edit without erasing them. Pass [] to clear them explicitly.
+    `next_id`/`surveys` = None likewise preserve what is on disk."""
+    disk = None
+    if facades is None or next_id is None or surveys is None:
+        try:
+            disk, _ = load_shapes_doc(path)
+        except (OSError, ShapesError):
+            disk = empty_shapes_doc()
+    doc = {"obstacles": obstacles, "geofence": geofence,
+           "facades": facades if facades is not None else disk["facades"],
+           "next_id": next_id if next_id is not None else disk["next_id"],
+           "surveys": surveys if surveys is not None else disk["surveys"]}
+    try:
+        return write_bytes_atomic(path, serialize_shapes(doc))
+    except (OSError, ValueError) as e:
         print("WARNING: could not save shapes file %s: %s" % (path, e))
+        return None
+
+
+def obstacles_near(obstacles, lat_min, lat_max, lon_min, lon_max, margin_m):
+    """The obstacles whose stored bbox comes within `margin_m` of the given
+    lat/lon box (normally the swarm's fixes). EXACT for avoidance when
+    margin_m >= r0_obs: an obstacle exerts zero force beyond r0_obs of its
+    ring, and the ring lies inside its bbox. Cheap - four comparisons per
+    obstacle, no lat/lon->metres conversion - which is what lets the
+    controller carry hundreds of auto obstacles at no per-tick cost.
+    Never use this on the geofence."""
+    dlat = margin_m / EARTH_M_PER_DEG
+    cos_lat = max(0.01, math.cos(math.radians(0.5 * (lat_min + lat_max))))
+    dlon = margin_m / (EARTH_M_PER_DEG * cos_lat)
+    la0, la1 = lat_min - dlat, lat_max + dlat
+    lo0, lo1 = lon_min - dlon, lon_max + dlon
+    return [ob for ob in obstacles
+            if ob["lat_max"] >= la0 and ob["lat_min"] <= la1
+            and ob["lon_max"] >= lo0 and ob["lon_min"] <= lo1]
 
 
 # ---------- self-check ----------
@@ -933,8 +1331,137 @@ def _selftest():
         check("corrupt ring degrades to its bbox rect",
               len(obs3) == 1 and "vertices" not in obs3[0] and f3 is not None,
               obs3)
+
+        # ---- metadata whitelist (auto-obstacle map) --------------------
+        meta = {"origin": "auto", "class": "building", "height_m": 21.4,
+                "top_amsl_m": 431.25, "ground_amsl_m": 409.8,
+                "height_source": "lidar", "egids": [1234, "5678", "x"],
+                "survey": "s1", "lidar_year": 2023, "buffer_m": 0.5,
+                "parts": 3, "bogus_key": "dropped"}
+        auto = normalize_polygon_obstacle(ring, "Block of 3", "av+lidar", meta)
+        auto["id"] = 3
+        survey = {"id": "s1", "area": [[lat0, lon0]], "params": {"gap": 2.0},
+                  "bad": float("nan")}
+        sha_w = save_shapes(path, [rect, poly, auto], fence, [], next_id=7,
+                            surveys=[survey])
+        doc, sha_r = load_shapes_doc(path)
+        a3 = doc["obstacles"][2]
+        check("metadata round-trips",
+              a3.get("height_m") == 21.4 and a3.get("origin") == "auto"
+              and a3.get("egids") == [1234, 5678]
+              and a3.get("lidar_year") == 2023, a3)
+        check("unknown metadata key dropped", "bogus_key" not in a3)
+        check("next_id + surveys round-trip",
+              doc["next_id"] == 7 and doc["surveys"][0]["id"] == "s1"
+              and "bad" not in doc["surveys"][0], doc["surveys"])
+        with open(path, "rb") as fh:
+            disk_bytes = fh.read()
+        check("save returns the sha of the exact file bytes",
+              sha_w is not None and sha_w == sha_r == shapes_sha(disk_bytes),
+              (sha_w, sha_r))
+
+        bad_meta = dict(auto)
+        bad_meta.update({"height_m": "tall", "top_amsl_m": float("inf"),
+                         "origin": "alien"})
+        cleaned = clean_obstacle_meta(bad_meta)
+        check("bad metadata value drops only its own key",
+              "height_m" not in cleaned and "top_amsl_m" not in cleaned
+              and "origin" not in cleaned
+              and cleaned.get("ground_amsl_m") == 409.8, cleaned)
+
+        try:
+            old_obs, old_fence = load_shapes_pre_v2(path)
+            ok_skew = len(old_obs) == 3 and old_fence is not None
+            detail = len(old_obs)
+        except Exception as e:          # noqa: BLE001 - that IS the failure
+            ok_skew, detail = False, "pre-v2 loader raised: %r" % (e,)
+        check("VERSION SKEW: pre-v2 reader reads a metadata-rich file",
+              ok_skew, detail)
+
+        named = normalize_obstacle(lat0, lon0, lat0 + dlat(5), lon0 + dlon(5),
+                                   label="crane", source="manual")
+        named["id"] = 9
+        save_shapes(path, [named], None, [])
+        check("rect label/source survive a reload",
+              load_shapes(path)[0][0].get("label") == "crane")
+
+        # NaN must fail the SAVE, leaving the previous file intact.
+        before = read_file_bytes(path)
+        nan_fence = [[lat0, lon0], [float("nan"), lon0], [lat0, lon0 + 1e-3]]
+        res = save_shapes(path, [named], nan_fence, [])
+        check("NaN refused at save, file untouched",
+              res is None and read_file_bytes(path) == before)
+
+        # Strict parse vs. the lenient legacy wrapper.
+        try:
+            parse_shapes(b'{"obstacles": [{"id": 1, "lat_min": 1}]}')
+            strict = False
+        except ShapesError:
+            strict = True
+        check("parse_shapes raises on a record without a bbox", strict)
+        junk = os.path.join(tmpdir, "junk.json")
+        with open(junk, "wb") as fh:
+            fh.write(b"{not json")
+        check("load_shapes wrapper keeps its ([], None) contract",
+              load_shapes(junk) == ([], None))
+
+        # A save must get through while another process/thread has the file
+        # open (Windows sharing violation on os.replace -> retried).
+        import threading as _th
+        opened = _th.Event()
+
+        def hold_open():
+            with open(path, "rb"):
+                opened.set()
+                time.sleep(0.2)
+        holder = _th.Thread(target=hold_open)
+        holder.start()
+        opened.wait(2.0)
+        res = save_shapes(path, [rect], None, [])
+        holder.join()
+        check("save succeeds while a reader holds the file",
+              res is not None and len(load_shapes(path)[0]) == 1, res)
+        check("previous content kept as .bak",
+              os.path.isfile(path + ".bak"))
+        check("no temp files left behind",
+              not [f for f in os.listdir(tmpdir) if ".tmp-" in f],
+              os.listdir(tmpdir))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # ---- bbox prefilter is exact for avoidance ------------------------
+    import random
+    rng = random.Random(7)
+    avf = ObstacleAvoidance()
+    r0_m = avf.r0_obs * avf.scale
+    obstacles = []
+    for k in range(120):
+        cn, ce = rng.uniform(-300, 300), rng.uniform(-300, 300)
+        w, h = rng.uniform(4, 40), rng.uniform(4, 40)
+        ringk = [[lat0 + dlat(cn), lon0 + dlon(ce)],
+                 [lat0 + dlat(cn), lon0 + dlon(ce + w)],
+                 [lat0 + dlat(cn + h), lon0 + dlon(ce + w)],
+                 [lat0 + dlat(cn + h), lon0 + dlon(ce)]]
+        o = normalize_polygon_obstacle(ringk)
+        o["id"] = k + 1
+        obstacles.append(o)
+    worst = 0.0
+    for _ in range(300):
+        dn, de = rng.uniform(-320, 320), rng.uniform(-320, 320)
+        dlat_d, dlon_d = lat0 + dlat(dn), lon0 + dlon(de)
+        near = obstacles_near(obstacles, dlat_d, dlat_d, dlon_d, dlon_d,
+                              r0_m + 1.0)
+        f_all = avf.GetObstacleForce(
+            (0.0, 0.0), (0.0, 0.0), [],
+            polys_ne=[polygon_to_ne(o["vertices"], dlat_d, dlon_d)
+                      for o in obstacles])
+        f_near = avf.GetObstacleForce(
+            (0.0, 0.0), (0.0, 0.0), [],
+            polys_ne=[polygon_to_ne(o["vertices"], dlat_d, dlon_d)
+                      for o in near])
+        worst = max(worst, abs(f_all[0] - f_near[0]), abs(f_all[1] - f_near[1]))
+    check("obstacles_near: forces identical with/without the filter",
+          worst == 0.0, worst)
 
     print("\n%s" % ("ALL PASS" if ok[0] else "FAILURES ABOVE"))
     return 0 if ok[0] else 1

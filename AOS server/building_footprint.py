@@ -7,23 +7,19 @@ importantly, so an edge of that outline can become a PLANAR inspection wall
 with its TRUE bearing (see clip_scene_plane.facade_from_line, versus
 facade_from_obstacle whose azimuth can only be 0 or 90).
 
-SOURCE: OpenStreetMap, via the Overpass API. Chosen after checking the Swiss
-federal alternatives, which do NOT work for this:
+SOURCES (CadastreFootprints, which swarm_gui.py's /footprint uses):
+  1. The Swiss CADASTRAL SURVEY (amtliche Vermessung): the surveyed ground wall
+     line with its EGID, from the geodienste.ch WFS - or, in Vaud, which gates
+     that WFS, from the canton's own public REST service. Fetched through
+     swiss_geodata.py. This is the default since 2026-11.
+  2. OpenStreetMap via the Overpass API (`lookup()` below), as the fallback.
+  An earlier version of this docstring said the federal sources "do not work".
+  That was true of the api3 `identify` layers only (vec25-gebaeude answers at
+  EPFL with ONE generalized 117 425 m² block; cadastralwebmap-farbe returns the
+  PARCEL, not the building). The cadastral WFS works. The full comparison,
+  including swissTLM3D / swissBUILDINGS3D, is in OBSTACLE_DATA_SOURCES.md.
 
-  - `ch.swisstopo.vec25-gebaeude` (api3 identify) is the national map at
-    1:25 000. At EPFL it answers with ONE MultiPolygon of area 117 425 m² —
-    the whole built-up block generalized and merged. Useless for one facade.
-  - `ch.kantone.cadastralwebmap-farbe` IS identify-queryable and IS ground-true,
-    but it returns the cadastral PARCEL (egris_egrid / number / ak), not a
-    building.
-  - swissTLM3D / swissBUILDINGS3D have the accuracy but are download-only
-    (STAC tiles), not a click endpoint.
-
-So swisstopo enters this feature as a *basemap* — the ground-true visual
-cross-check you switch to in the GUI's layer control — and OSM supplies the
-geometry.
-
-ACCURACY, stated plainly: OSM is crowd-sourced, not a survey product. Swiss
+ACCURACY, stated plainly (for the OSM fallback): OSM is crowd-sourced, not a survey product. Swiss
 coverage is good and often cadastral-derived, but no per-building guarantee
 exists. What makes it usable is that CLAUDE.md's plane-error budget is
 explicit — the seam cost is f·B·δZ/Z² px, so the 2026-08-11 MED clips
@@ -262,11 +258,14 @@ class FootprintCache:
             for e in data.get("footprints") or []:
                 ring = [[float(v[0]), float(v[1])] for v in e["vertices"]]
                 if len(ring) >= 3:
-                    out.append({"vertices": ring,
-                                "label": str(e.get("label") or "building"),
-                                "source": str(e.get("source") or ""),
-                                "area_m2": float(e.get("area_m2") or 0.0),
-                                "ts": float(e.get("ts") or 0.0)})
+                    rec = {"vertices": ring,
+                           "label": str(e.get("label") or "building"),
+                           "source": str(e.get("source") or ""),
+                           "area_m2": float(e.get("area_m2") or 0.0),
+                           "ts": float(e.get("ts") or 0.0)}
+                    if e.get("egid"):
+                        rec["egid"] = int(e["egid"])
+                    out.append(rec)
             return out
         except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
             print("WARNING: could not load %s: %s — starting with an empty "
@@ -297,7 +296,7 @@ class FootprintCache:
             keep = [e for e in self._entries
                     if not (src and e.get("source") == src)]
             rec = {k: entry[k] for k in ("vertices", "label", "source",
-                                         "area_m2") if k in entry}
+                                         "area_m2", "egid") if k in entry}
             rec["ts"] = time.time()
             keep.append(rec)
             # Oldest out first once the cap is hit.
@@ -371,6 +370,93 @@ def lookup(lat, lon, radius_m=DEFAULT_RADIUS_M, cache=None, refresh=False,
     return out
 
 
+# ---------- cadastral survey first ----------
+
+class CadastreFootprints:
+    """The /footprint backend: the official cadastral survey first, OSM as
+    the fallback. A cadastral outline is the surveyed GROUND wall line (with
+    the federal EGID), so for a PLANAR facade it beats OSM, whose outlines
+    are crowd-sourced and sometimes traced from leaning imagery. Fetched
+    through swiss_geodata (geodienste.ch, plus Vaud's own service, which is
+    the only route there - see OBSTACLE_DATA_SOURCES.md) and cached in the
+    same FootprintCache, so a building picked once answers offline."""
+
+    def __init__(self, cache, geodata, offline=False):
+        self.cache = cache
+        self.gd = geodata
+        self.offline = bool(offline)
+
+    def lookup(self, lat, lon, radius_m=DEFAULT_RADIUS_M, refresh=False):
+        try:
+            lat = float(lat)
+            lon = float(lon)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad coordinates", "cached": False}
+        if self.cache is not None and not refresh:
+            hit = self.cache.find(lat, lon)
+            if hit and str(hit.get("source", "")).startswith("av:"):
+                hit.pop("ts", None)
+                hit.update({"ok": True, "cached": True})
+                return hit
+        note = None
+        if self.gd is not None:
+            import swiss_geodata as sg
+            try:
+                e, n = sg.wgs84_to_lv95(lat, lon)
+                r = 60.0
+                blds, report = self.gd.cadastre_buildings(e - r, n - r,
+                                                          e + r, n + r)
+                cands = []
+                for b in blds:
+                    ring = [[round(v[0], 7), round(v[1], 7)] for v in
+                            (sg.lv95_to_wgs84(p[0], p[1]) for p in b["ring"])]
+                    cands.append({
+                        "vertices": ring,
+                        "label": ("Building EGID %s" % b["egid"]
+                                  if b.get("egid") else "Building"),
+                        "source": "av:%s:%s" % (b.get("provider"),
+                                                b.get("egid") or b["id"]),
+                        "egid": b.get("egid"),
+                        "area_m2": round(ring_area_m2(ring), 1)})
+                best = _pick(cands, lat, lon)
+                if best is not None:
+                    ring, worst = simplify_ring(best["vertices"])
+                    out = {"ok": True, "cached": False, "vertices": ring,
+                           "label": best["label"], "source": best["source"],
+                           "egid": best["egid"], "area_m2": best["area_m2"]}
+                    if len(ring) != len(best["vertices"]):
+                        out["note"] = ("outline thinned from %d to %d vertices "
+                                       "(moved a corner by up to %.2f m)"
+                                       % (len(best["vertices"]), len(ring),
+                                          worst))
+                    if self.cache is not None:
+                        self.cache.put(out)
+                    return out
+                bad = [k for k, v in report.items() if v != "ok"]
+                note = ("no cadastral building here" if not bad else
+                        "cadastre unavailable (%s)" % ", ".join(
+                            "%s: %s" % (k, report[k]) for k in bad))
+            except Exception as ex:          # noqa: BLE001 - fall back to OSM
+                note = "cadastre failed: %s" % ex
+        if self.offline:
+            # No network at all: whatever was picked before, nothing else.
+            hit = self.cache.find(lat, lon) if self.cache is not None else None
+            if hit:
+                hit.pop("ts", None)
+                hit.update({"ok": True, "cached": True,
+                            "note": "offline - served from cache"})
+                return hit
+            return {"ok": False, "cached": False,
+                    "error": "offline, and this building was never picked "
+                             "or prepared here"}
+        res = lookup(lat, lon, radius_m=radius_m, cache=self.cache,
+                     refresh=refresh)
+        if res.get("ok") and note:
+            res["note"] = (note + " - OpenStreetMap outline instead; check it "
+                           "against the Cadastral basemap")
+        return res
+
+
 # ---------- self-check ----------
 
 def _selftest():
@@ -433,9 +519,10 @@ def _selftest():
     check("relation: largest closed outer member used",
           len(rc) == 1 and rc[0]["source"] == "osm:relation/9", rc)
 
-    big = [[lat0 + dlat(20 * math.cos(2 * math.pi * i / 120)),
-            lon0 + dlon(20 * math.sin(2 * math.pi * i / 120))]
-           for i in range(120)]
+    n_big = MAX_POLY_VERTICES + 56          # always over the cap
+    big = [[lat0 + dlat(20 * math.cos(2 * math.pi * i / n_big)),
+            lon0 + dlon(20 * math.sin(2 * math.pi * i / n_big))]
+           for i in range(n_big)]
     thin, worst = simplify_ring(big)
     check("over-long ring thinned to the cap",
           len(thin) == MAX_POLY_VERTICES, len(thin))

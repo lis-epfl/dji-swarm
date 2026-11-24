@@ -5,11 +5,18 @@
 # push to the GUI by default. The GUI never touches ds_wrapper, so this can run
 # in its own (non-elevated) terminal on any Python >= 3.7.
 #
+# It is also where the obstacle map is built: "Build obstacle map" in the
+# Obstacles panel (Swiss cadastral survey + swisstopo LiDAR). Running this alone
+# at the office with internet PREPARES the site (downloads are cached in
+# geodata_cache/), so in the field it works with -Offline.
+#
 # Usage:
 #   .\dji-gui.ps1                 # serve on 127.0.0.1:8000 and open a browser
 #   .\dji-gui.ps1 -HttpPort 9000
 #   .\dji-gui.ps1 -Lan            # bind 0.0.0.0 so a tablet on the LAN can view
-#   .\dji-gui.ps1 -NoBuildingLookup   # no outbound OSM queries from Pick building
+#   .\dji-gui.ps1 -Offline        # no outbound geodata requests: cached data only
+#   .\dji-gui.ps1 -GeodataCache 'D:\geodata'   # where the LiDAR/cadastre cache lives
+#   .\dji-gui.ps1 -NoBuildingLookup   # older name for -Offline
 #
 # If PowerShell blocks the script, either run once with:
 #   powershell -ExecutionPolicy Bypass -File .\dji-gui.ps1
@@ -19,13 +26,22 @@
 param(
     [int]$HttpPort = 8000,
     [switch]$Lan,
-    # Disable the map's "Pick building" OSM Overpass lookups (the only outbound
-    # request this server makes; map tiles are fetched by the browser itself).
-    [switch]$NoBuildingLookup
+    # No outbound geodata requests (swisstopo LiDAR/terrain, cadastral survey,
+    # OpenStreetMap): the obstacle map and Pick building use only what is
+    # already cached. Map tiles are fetched by the browser and are unaffected.
+    [switch]$Offline,
+    # Older name for -Offline (it used to cover only Pick building's queries).
+    [switch]$NoBuildingLookup,
+    # Folder for the downloaded LiDAR/terrain tiles, cadastral footprints and
+    # prepared sites (default: geodata_cache\ next to swarm_gui.py).
+    [string]$GeodataCache
 )
 
 $HttpHost = if ($Lan) { "0.0.0.0" } else { "127.0.0.1" }
-$Extra = if ($NoBuildingLookup) { " --no-footprint-lookup" } else { "" }
+$Extra = ""
+if ($Offline -or $NoBuildingLookup) { $Extra += " --offline" }
+# Single-quoted so a path with spaces survives the double-quoted -Command.
+if ($GeodataCache) { $Extra += " --geodata-cache '$GeodataCache'" }
 
 wt.exe --size 240,60 `
   new-tab --title "swarm-gui" `

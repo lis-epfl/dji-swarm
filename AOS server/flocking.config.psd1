@@ -238,4 +238,12 @@
     # Repulsion gain (max push ~= CObs * 1.45 m/s at contact; 4.3 matches the
     # Unity sim). CLI: -CObs
     CObs = 4.3
+
+    # --- Automatic obstacle map (GUI "Build obstacle map") ---
+    # $true = the GUI makes NO outbound geodata requests (swisstopo LiDAR and
+    # terrain, cadastral survey, OpenStreetMap): the obstacle map and Pick
+    # building use only what is cached in geodata_cache\. Prepare the site at
+    # the office first (.\dji-gui.ps1, pan/zoom over it or draw the geofence).
+    # Map tiles are fetched by the browser either way. CLI: -Offline
+    GeodataOffline = $false
 }

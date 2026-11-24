@@ -84,16 +84,21 @@ no video.
     `OlfatiSaber` cohesion/velocity-consensus class, plus `ObstacleAvoidance` — a port of
     the Unity sim's `GetObstacleForce` β-agent term for 2D **virtual obstacles** (axis-
     aligned rectangles *and* real building-footprint polygons, `poly_force`) and one
-    **geofence polygon** whose edges repel inward. Shapes are
-    **drawn on the GUI map** ("Add obstacle" click-drag / "Pick building" click /
-    "Add geofence" vertex clicks →
-    `/command` POST → UDP :5098 → `command_listener` → `meta["obstacles"]`/`meta["geofence"]`/
-    `meta["facades"]`, persisted to `AOS server/shapes.json`, gitignored). Shape validation +
-    shapes.json persistence live in this module and are shared with `swarm_gui.py`, whose own
-    `ShapesStore` also applies/saves every edit — so drawing works and shapes stay visible
-    with NO controller running (the GUI serves them as `data.shapes`; a live controller's
-    meta echo remains authoritative). See the
-    [shapes.json compatibility gotcha](#critical-gotchas) before touching the file format.
+    **geofence polygon** whose edges repel inward.
+    - **Where shapes come from:** they are made in the GUI's **Obstacles panel**: the
+      automatic **Build obstacle map** (see `automap.py`), "Draw rectangle" click-drag,
+      "Pick building" click, and "Add geofence" vertex clicks.
+    - **Who writes `shapes.json`:** `swarm_gui.py` is the file's **single writer**
+      (`AOS server/shapes.json`, gitignored; `shapes_sync.ShapesWriter`). It saves first,
+      then sends the controller a `{"action": "reload_shapes"}` UDP hint. The controller
+      only **reads** the file (`shapes_sync.ShapesReader`): on that hint, and again at every
+      swarming Start.
+    - **What lives here:** shape validation, the per-key **metadata whitelist**
+      (`OBSTACLE_META`: `origin`, `height_m`, `top_amsl_m`, `egids`, `survey`, …), strict
+      parsing (`parse_shapes`, raising `ShapesError`), atomic sha-stamped saves
+      (`write_bytes_atomic`), and the bbox prefilter `obstacles_near`.
+    - **Before touching the file format,** read the
+      [shapes.json compatibility gotcha](#critical-gotchas).
     `d_obs`/`r0_obs` params are PHYSICAL
     metres (divided by `scale` internally — Unity's raw d_obs=5.0 scaled would be 50 m
     physical). Geofence is also a hard cutoff: a drone outside it is braked, gets a
@@ -153,22 +158,83 @@ no video.
     `python udp_joystick_receiver.py --selftest` checks it, bare it's a live listener.
   - `joyreporter.py` — pygame joystick debug readout.
   - `building_footprint.py` — the **"Pick building"** lookup: one map click → a real
-    building outline, from **OpenStreetMap via Overpass** (`lookup()`, plus a
-    `FootprintCache` keyed by GEOMETRY — a click inside a ring already on file hits, so a
-    site surveyed at the office answers in the field with no connectivity). Proxied through
-    `swarm_gui.py`'s `/footprint` route rather than fetched by the browser, for that cache.
-    OSM was chosen after the Swiss federal alternatives were checked and **do not work**:
-    `ch.swisstopo.vec25-gebaeude` (api3 identify) answers at EPFL with ONE generalized
-    117 425 m² MultiPolygon — the whole block merged at 1:25 000 — and
-    `ch.kantone.cadastralwebmap-farbe` is identify-queryable and ground-true but returns
-    the cadastral **parcel** (`egris_egrid`), not a building; swissTLM3D / swissBUILDINGS3D
-    have the accuracy but are download-only (STAC). So swisstopo enters this feature as a
-    **basemap** (the cadastral layer is the ground-true visual cross-check) and OSM supplies
-    the geometry. **OSM is crowd-sourced, not surveyed** — `clip_scene_plane.analyse()`
-    warns when a facade's source is `osm:` and prints the clip's own `tolerance_m`, which is
-    what actually decides whether an outline was good enough. Pure stdlib (`urllib`), no
-    `ds_wrapper`; `python building_footprint.py` self-checks offline,
-    `python building_footprint.py LAT LON` does a live probe.
+    building outline.
+    - **Sources, in order** (`CadastreFootprints`):
+      1. the **Swiss cadastral survey** (via `swiss_geodata.py`): the official surveyed
+         ground wall line with its EGID, from geodienste.ch, or Vaud's own service in VD;
+      2. **OpenStreetMap via Overpass** as the fallback.
+    - **Offline:** a `FootprintCache` keyed by GEOMETRY means a click inside a ring already
+      on file hits, so a site surveyed at the office answers in the field with no
+      connectivity.
+    - **Plumbing:** proxied through `swarm_gui.py`'s `/footprint` route, which adds the
+      building's LiDAR height from a prepared site and a `covered_by` id when an obstacle
+      already covers it. A facade picked there then reuses that obstacle instead of stacking
+      a duplicate.
+    - **History:** an earlier version of this note said the federal sources "do not work".
+      That was true only of api3 `identify` layers (vec25 merges blocks; the cadastral
+      webmap returns parcels). The cadastral WFS does work: see
+      [`OBSTACLE_DATA_SOURCES.md`](AOS%20server/OBSTACLE_DATA_SOURCES.md).
+    - **OSM is crowd-sourced, not surveyed:** `clip_scene_plane.analyse()` warns when a
+      facade's source is `osm:` (cadastral ones are `av:<provider>:<EGID>`).
+    - Pure stdlib; `python building_footprint.py` self-checks offline.
+  - `swiss_geodata.py` — data ACCESS for the automatic obstacle map, stdlib at import (numpy
+    and OpenCV are imported inside the raster functions only).
+    - **Coordinates:** rigorous LV95⇄WGS84, matching swisstopo REFRAME within 1.4 cm, with
+      pinned fixtures.
+    - **Network:** throttled, cached HTTP with the bundled `certs/swisssign_gold_ca_g2.pem`
+      (geodienste.ch's root, which Python 3.7 may lack).
+    - **Rasters:** STAC lookup of swisstopo tiles, then whole-tile download and
+      `cv2.imdecode` of swissSURFACE3D Raster (DSM 0.5 m, the LiDAR point cloud gridded) and
+      swissALTI3D (DTM 2 m).
+    - **Footprints:** `cadastre_buildings()` = geodienste.ch WFS `ms:LCSF` where
+      `Art='Gebaeude'`, plus Vaud's REST layer `vd.batiment` (geodienste returns nothing
+      for VD). It reports each provider separately, and underground buildings are excluded.
+      `osm_buildings()` is the fallback.
+    - **Offline:** cache under `geodata_cache/` (gitignored, 2 GB cap). `offline=True` means
+      cache only.
+    - **Why these sources and not the others** (swissBUILDINGS3D, TLM, vector tiles, GWR,
+      the raw point cloud) is in **`AOS server/OBSTACLE_DATA_SOURCES.md`**. Read it before
+      swapping one.
+    - `python swiss_geodata.py` self-checks offline; `… probe LAT LON [--offline]` runs a
+      live check.
+  - `auto_obstacles.py` — the numpy/OpenCV processing for the automatic map. It only ever
+    runs as a **subprocess** (`job IN OUT`), never inside the GUI. Three steps:
+    - **`prepare`** builds a per-area "site index": every building's outline (footprint
+      plus roof-continuous overhang, never into a neighbour), its height above ground (99th
+      percentile of the 3×3-max nDSM; **known only if ≥ 80 % of the footprint is elevated**,
+      else none = full column), its top and its ground elevation (LN02). It also finds
+      smooth "LiDAR-only" structures that no footprint covers, and shifts OSM rings onto
+      the LiDAR.
+    - **`merge`** combines the kept buildings into blocks. Touching buildings are merged,
+      because separate polygons trap a drone on a party wall. Open spaces of 400 m² or more
+      are kept as **keyhole holes** (smaller ones are filled). Outlines are simplified
+      outward and raster-proven to contain their cells. Blocks too complex for 1 m
+      tolerance are **split into ≤ 128-vertex pieces**.
+    - **`snap`** finds what a rectangle drawn on leaning imagery was traced around, using a
+      shift search over cadastral footprints first and LiDAR components second, and
+      reports the lean.
+    - `python auto_obstacles.py selftest` uses synthetic rasters; `… prepare --lat --lon
+      --radius` runs live.
+  - `automap.py` — the GUI server's half of the automatic map (stdlib).
+    - **Background preparation**, never touching shapes. Triggers: the geofence (at startup
+      and when set), the drones' first fixes, and the view idle at zoom ≥ 17. Deduplicated
+      by area; the site index is versioned (`SITE_FORMAT_VERSION`), so stale indexes are
+      ignored.
+    - **The draft:** **Build** opens a server-side draft: per building, coloured by height,
+      flagged (unknown height / not in the cadastre / drone inside / overlaps your
+      obstacle).
+    - **Confirm** runs `merge` and makes **one** `ShapesWriter` transaction that replaces
+      the previous automatic map and records a `surveys` entry. Start is refused while a
+      draft is open.
+    - **Other actions:** "Edit buildings" reopens a survey's draft offline; "Snap to LiDAR"
+      replaces a drawn rectangle with the true outline. The routes are under `/automap/*`.
+  - `shapes_sync.py` — **ShapesWriter** (GUI) and **ShapesReader** (controller).
+    - **Writer:** immutable snapshots, transactions including bulk operations, and
+      compare-and-swap on a `base_sha` (409). It adopts external edits and holds a
+      single-instance lock (`shapes.json.lock`), so a second GUI exits.
+    - **Reader:** reads the file once, then hashes and parses those bytes. On a corrupt file
+      it **keeps the previous snapshot** and sets `error`, which refuses Start.
+    - Neither side ever polls. `python shapes_sync.py` self-checks.
   - `swarm_gui.py` — browser GUI server: a satellite map (default EPFL Lausanne) showing
     each drone's position + heading, a complete graph of inter-drone distance lines
     (**3D** metres labelled, split into horizontal/vertical when the pair is stacked), and
@@ -180,24 +246,44 @@ no video.
     `meta["plane_gain"]`, with the controller free to refuse the toggle and echo it back off)
     plus the **Record clip** button and its REC chip (`meta["recording"]`, see
     `clip_recorder.py`; the button hides itself if the controller doesn't publish that key).
-    A **basemap switcher** (the layer control, top right) offers Esri World Imagery
-    (default, worldwide) plus **SWISSIMAGE** and the **swisstopo cadastral webmap** — the
-    latter renders the official cadastral survey, so its outlines are TRUE GROUND outlines
-    with none of the roof lean that makes a satellite roofline worth 5-7 m (see the
-    [satellite-parallax gotcha](#critical-gotchas)); both swisstopo layers are
-    Switzerland/Liechtenstein only, hence Esri staying the default. The choice persists in
-    `localStorage`. **"Pick building"** clicks a building → `/footprint`
-    (`building_footprint.py`) → its outline previews → **Add obstacle** stores it as a
-    polygon obstacle, or clicking one **wall** of that outline stores the wall as a
-    **facade** (amber on the map; the popup carries a ready-to-paste
-    `--set-plane-from-facade <id>`). That is the accurate route to a PLANAR scene plane —
-    see `clip_scene_plane.py`. **Does NOT import `ds_wrapper`** — it
-    only LISTENS on UDP :5099 for telemetry pushed by a running controller (so it runs
-    unprivileged, in its own terminal, on any Python ≥3.7; it does import the pure
-    `olfati_saber` module for the shared shapes helpers, and owns a `ShapesStore` that
-    loads/saves `shapes.json` so obstacle/geofence drawing works without a controller).
-    Frontend assets in `gui/`
-    (Leaflet + Esri World Imagery tiles, needs internet, no API key).
+    - **Basemaps.** A **basemap switcher** (the layer control, top right) offers:
+      - Esri World Imagery (the default, worldwide);
+      - **SWISSIMAGE**;
+      - the **swisstopo cadastral webmap**: the official cadastral survey, so its outlines
+        are TRUE GROUND outlines;
+      - the **LiDAR relief** (hillshade of swissSURFACE3D): every building and tree at its
+        true position, also offered as an overlay with an opacity slider.
+
+      Both of the last two are free of the roof lean that makes a satellite roofline worth
+      5–7 m; see the [satellite-parallax gotcha](#critical-gotchas). The swisstopo layers
+      cover Switzerland/Liechtenstein only, hence Esri stays the default. The choice
+      persists in `localStorage`.
+    - **The Obstacles panel** (one controls-bar button) holds every map-editing tool:
+      - **Build obstacle map** (see `automap.py`: build once on the button, verify the
+        draft by clicking buildings, Confirm);
+      - **Pick building** (`/footprint`): **Add obstacle** stores the outline as a polygon
+        obstacle, or clicking one **wall** stores it as a **facade** (amber; the popup
+        carries `--set-plane-from-facade <id>`), the accurate route to a PLANAR scene plane;
+      - **Draw rectangle**, whose popup has **Snap to LiDAR**;
+      - the geofence tools;
+      - scoped **Clear** (auto / manual / all, confirmed).
+    - **`shapes.json`: this server is its single writer.** Its writer (`shapes_sync.py`)
+      saves each edit, then hints the controller to reload. `ControllerSync` compares the
+      controller's published `shapes_sha` with its own and re-sends the hint while they
+      differ; a chip shows *syncing / NOT ON THIS MAP / error / other file / controller
+      too old*.
+    - **Rendering.** The page re-renders shapes only when the sha changes (`/shapes`, canvas
+      renderer). It used to rebuild every shape every 200 ms, which closed popups.
+    - **Start.** Start carries the sha the page rendered, and a mismatch is refused with
+      409.
+    - **Isolation.** It **does NOT import `ds_wrapper`**. It only LISTENS on UDP :5099 for
+      telemetry pushed by a running controller, so it runs unprivileged, in its own
+      terminal, on any Python ≥ 3.7. Its import chain stays stdlib; numpy and OpenCV run in
+      `auto_obstacles.py` subprocesses.
+    - **Flags:** `--offline` (no outbound geodata at all), `--geodata-cache`,
+      `--geodata-contact`.
+    - Frontend assets live in `gui/` (Leaflet + Esri World Imagery tiles, needs internet,
+      no API key).
   - `swarm_telemetry_feed.py` — `TelemetryFeedPublisher` embedded by `joystick_controller.py`
     and `swarm_flocking.py`; UDP-pushes a JSON telemetry snapshot to `swarm_gui.py` at 5 Hz
     (on by default; `--no-gui` to disable, `--gui-host/--gui-port` to redirect). Best-effort
@@ -765,6 +851,48 @@ In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400
   repulsion twice — `olfati_saber.py`'s self-check asserts that double-count is real).
   `python olfati_saber.py` carries the version-skew regression test; run it after any
   change to the format.
+- **`shapes.json` has ONE writer (the GUI), and the 5 Hz feed carries NO geometry.**
+  Until 2026-11 both the GUI and the controller applied every edit and wrote the file, and
+  the controller echoed the full obstacle lists in every telemetry datagram. That broke
+  three ways:
+  - **Feed blackout:** past about 64 KB (40–60 polygons) `sendto` fails with WinError 10040
+    inside a swallowed `except`, and the GUI loses *every drone*, not just the shapes.
+  - **Lost metadata:** the controller's re-normalising stripped fields it didn't know.
+  - **Racing writers:** two processes wrote the same file.
+
+  Now:
+  - **One writer.** `swarm_gui.py` writes through `shapes_sync.ShapesWriter` (binary,
+    per-process temp name, fsync, `.bak`, Windows `PermissionError` retry,
+    `allow_nan=False`), then sends `{"action": "reload_shapes"}`.
+  - **A reader that never writes.** `swarm_flocking.py` reads through `ShapesReader` and
+    treats every legacy shape action from an older GUI as a reload too.
+  - **sha instead of geometry.** The feed sends `shapes_sha` plus counts (`feed_meta`); the
+    GUI compares shas and re-sends the hint while they differ. `clip_recorder` still gets
+    the full lists through its own `meta_source`.
+  - **Rules that bite:**
+    - **A corrupt file never becomes "no obstacles, no geofence".** The reader keeps its
+      previous snapshot and Start is refused (`meta["start_refused"]`); the GUI quarantines
+      the file as `shapes.json.corrupt-*` and restores `.bak`.
+    - **Metadata is a per-key whitelist** (`olfati_saber.OBSTACLE_META`): a bad value drops
+      only that key.
+    - **A missing `height_m` means "unknown = infinite column"**, which is also what every
+      reader that strips metadata assumes. Conservative, like the bbox contract above.
+    - **Ids are never reused** (top-level `next_id`).
+    - **Two GUIs on one file are refused** (`shapes.json.lock`). dji-flocking.ps1 always
+      starts one.
+  - **Caps.** `MAX_OBSTACLES` is 400 (was 32) and `MAX_POLY_VERTICES` 256 (was 64). That is
+    affordable only because the controller **prefilters by bbox** (`obstacles_near`, exact
+    for avoidance, about 1 ms/tick with 10 drones next to EPFL's 43-piece core). Re-measure
+    before raising them.
+- **Swarming Start has more gates now, and every refusal is visible.**
+  - **Shapes gate:** the GUI's rendered sha must equal the file's and the controller's
+    loaded snapshot; a corrupt file also refuses.
+  - **Inside-obstacle gate:** a drone horizontally inside an obstacle would get a ~6 m/s
+    ejection on arming. Merged blocks and filled courtyards make that likelier.
+  - **Joystick and identity gates,** as before.
+  - All of them set `meta["start_refused"] = {reason, event, t}`, which the GUI shows as a
+    chip plus a toast. Previously Start just re-enabled silently.
+  - The GUI also refuses Start while an automatic-map **draft** is open.
 - **Multi-drone = 1-based `drone_id`** everywhere, mapping to `DroneSwarmServer` shared-memory slots.
 - **Drone identity has TWO independent sources when `DroneIPs` is an explicit list — keep
   them reconciled.** Commands go to the N-th `DroneIPs` entry (RC/switch-port = the
@@ -963,11 +1091,10 @@ In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400
   the base of the facade *facing* the sensor is visible and traceable, while the far side's
   base is hidden under its own displaced roof and cannot be traced at all. Three ways round
   it, all better than tracing the tile:
-  **(1)** the GUI's **"Pick building"** — an OSM footprint is a ground outline, so it
-  carries no lean at all; pick the wall you filmed and use `--set-plane-from-facade`. This
-  is the default route now. Sanity-check the outline against the **Cadastral (swisstopo)**
-  basemap in the layer control, which draws the official cadastral survey; OSM is
-  crowd-sourced and `analyse()` says so in a warning.
+  **(1)** the GUI's **"Pick building"**. It returns the cadastral survey's ground wall line
+  (OSM only as the fallback), which carries no lean at all; pick the wall you filmed and use
+  `--set-plane-from-facade`. This is the default route now. Sanity-check an OSM outline
+  against the **Cadastral (swisstopo)** basemap; `analyse()` warns about `osm:` sources.
   **(2)** Swiss cadastral footprints read by hand (`map.geo.admin.ch`, true ground
   outlines, right-click gives WGS84) → `--set-plane-from-line`.
   **(3)** fly a drone along the facade a metre or two off it, trace **its GPS track**, and
@@ -975,6 +1102,20 @@ In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400
   because the aircraft's absolute GPS bias is then common-mode with the clip's and cancels
   out of the subtraction, leaving differential error (~0.5 m) instead of absolute (~2 m) —
   no map, OSM or cadastral, can do that.
+
+  **The same lean is why obstacles are never built from imagery.**
+  - **The size of the lean:** SWISSIMAGE (2017–2025) is ADS100 line-scanner imagery
+    orthorectified on the TERRAIN. Roofs lean across-track (mostly north–south), up to about
+    0.42 × height, and the amount varies across a flight strip.
+  - **Automatic map:** its outlines come from the cadastre and the LiDAR, both true
+    positions.
+  - **Checking alignment:** the **LiDAR relief** layer and overlay show the true positions,
+    so obstacles visibly sit on the real buildings.
+  - **Hand-drawn rectangles:** **Snap to LiDAR** finds the building a rectangle drawn on the
+    imagery was traced around (shift search) and reports the lean it measured.
+  - **True orthophoto:** swisstopo's SWISSIMAGE becomes one from the 2026 flights (Vaud is
+    flown in 2026). Once that reaches the WMTS, the imagery stops leaning.
+  - Details are in `AOS server/OBSTACLE_DATA_SOURCES.md`.
 - **The `.ps1` launchers are the real entry points — keep them in sync.** The operator does
   not run `python …` by hand; they run `.\dji-joystick.ps1` / `.\dji-flocking.ps1` /
   `.\dji-gui.ps1` (all in `AOS server/`). Each launcher hard-codes the `python` command line
@@ -1026,8 +1167,8 @@ In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400
 | Launcher | Starts | Params → script flags |
 | --- | --- | --- |
 | `.\dji-joystick.ps1` | `joystick_controller.py` + `readController.py` | `-Slow`→`--slow` |
-| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Config`→alternate config path |
-| `.\dji-gui.ps1` | `swarm_gui.py` only | `-HttpPort`→`--http-port`, `-Lan`→`--http-host 0.0.0.0`, `-NoBuildingLookup`→`--no-footprint-lookup` (kills the map's outbound OSM Overpass queries; map tiles are fetched by the browser and are unaffected) |
+| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-Config`→alternate config path |
+| `.\dji-gui.ps1` | `swarm_gui.py` only | `-HttpPort`→`--http-port`, `-Lan`→`--http-host 0.0.0.0`, `-Offline`→`--offline` (no outbound geodata requests at all: swisstopo LiDAR/terrain, cadastral survey, OSM; the obstacle map and Pick building use only `geodata_cache\`; map tiles are fetched by the browser and are unaffected), `-NoBuildingLookup` (older alias of `-Offline`), `-GeodataCache`→`--geodata-cache`. Run this alone at the office to **prepare a site** (draw the geofence or pan over it) so the field can run `-Offline` |
 
 `dji-flocking.ps1`'s launch settings live in **`AOS server/flocking.config.psd1`** (a
 code-free PowerShell data file read with `Import-PowerShellDataFile`). Precedence is
@@ -1082,6 +1223,31 @@ python swarm_gui.py --http-host 0.0.0.0   # expose on the LAN (e.g. a tablet)
 The banner reads "Feed connected" only while a controller is publishing; "No telemetry feed"
 means no controller is running (or it was started with `--no-gui`).
 
+**Pre-flight obstacle map** (Obstacles panel, via the controls-bar button):
+1. **Prepare.** It happens in the background, with nothing to press. When the geofence is set,
+   the drones report their first fixes, or the view rests at zoom ≥ 17 over Switzerland, the
+   GUI downloads the cadastral footprints and LiDAR for that area and computes every
+   building's outline and height. The status line reads *Data ready*.
+   - At the office, `.\dji-gui.ps1` alone does this, so the field can run `-Offline`.
+2. **Build obstacle map.** It covers the geofence, or without one the view, and opens a
+   **draft**: buildings coloured by height.
+   - Red dashed: no LiDAR height (kept as a full column).
+   - Amber: a structure in no footprint source; check it on the imagery.
+   - Grey: dropped.
+   - **Click a building** to drop or restore it.
+   - Options: skip below X m, buffer, merge gap.
+   - Start is refused while the draft is open.
+3. **Confirm.** The kept buildings are merged into blocks and saved in one step, replacing the
+   previous automatic map, and the controller reloads.
+   - Manual obstacles are untouched and still work as before: **Draw rectangle** (then
+     optionally **Snap to LiDAR** from its popup) and **Pick building**.
+   - A stored block's popup has **Remove** and **Edit buildings**, which reopens the draft
+     from cache.
+   - Nothing rebuilds the map on its own.
+
+Phase 2 (height-aware avoidance, `--height-aware off|shadow|on`) is planned but **not built**:
+obstacles are infinite vertical columns; heights are informational (popups, build filter).
+
 ### Android app
 Gradle 8.11.1, but **no `gradlew` wrapper script is committed** — use Android Studio or a
 locally installed Gradle 8.11.x. Single module `:app`. Min SDK 26, target/compile SDK 34, arm64-v8a.
@@ -1102,6 +1268,8 @@ The root `.gitignore` excludes build output (`build/`, `.gradle/`, `x64/`, NuGet
 regenerable C++ binaries (`*.exe`, `*.lib`, `*.a`, `*.pyd`, `python37.dll` — rebuild via
 `AOS server/README.md`), heap dumps (`*.hprof`), `__pycache__/`, the bundled WebView2
 runtime, and the field-session artifacts (`flight_logs/`, `recordings/`, `saved_streams/`,
-`shapes.json`, `footprint_cache.json`). The prebuilt Android `.so` libs and assets under `lis-swarm-app/app/src/main/`
+`shapes.json` with its `.bak`/`.lock`/`.corrupt-*`/`.tmp-*` siblings, `footprint_cache.json`,
+and `geodata_cache/` — the swisstopo/cadastre downloads and prepared sites, ~15 MB per km²).
+The bundled public root `AOS server/certs/swisssign_gold_ca_g2.pem` **is** committed. The prebuilt Android `.so` libs and assets under `lis-swarm-app/app/src/main/`
 **are** committed (no source exists for them); the largest, `libdjisdk_jni.so` (~55 MB),
 trips GitHub's >50 MB warning but is under the 100 MB hard limit.

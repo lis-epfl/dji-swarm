@@ -132,17 +132,13 @@ from olfati_saber import (
     rect_to_ne,
     polygon_to_ne,
     point_in_polygon,
+    obstacles_near,
     DEFAULT_SHAPES_FILE,
-    MAX_FACADES,
-    MAX_OBSTACLES,
-    normalize_obstacle,
-    normalize_polygon_obstacle,
-    validate_facade,
-    validate_fence,
-    load_facades,
-    load_shapes,
-    save_shapes,
 )
+# The controller only READS shapes.json (the GUI is its single writer): it
+# reloads on the GUI's {"action": "reload_shapes"} hint and re-verifies the
+# file at every swarming Start. See shapes_sync.py.
+from shapes_sync import ShapesReader
 from image_stream_feed import ImageStreamPublisher
 from clip_recorder import (
     ClipRecorder, DEFAULT_RECORDING_DIR, DEFAULT_MAX_SECONDS,
@@ -835,22 +831,110 @@ DEFAULT_CMD_HOST = "127.0.0.1"
 DEFAULT_CMD_PORT = 5098
 
 
-def command_listener(swarming, meta, host, port, shapes_path=None):
+# Every GUI action that means "shapes.json changed". reload_shapes is the
+# current GUI's hint; the rest are what an older GUI still sends per edit.
+SHAPE_ACTIONS = frozenset((
+    "reload_shapes", "add_obstacle", "add_building", "add_facade",
+    "delete_facade", "clear_facades", "delete_obstacle", "clear_obstacles",
+    "set_geofence", "clear_geofence"))
+
+
+def apply_shapes_reload(reader, meta, why=""):
+    """Re-read shapes.json through `reader` and publish the result into meta.
+
+    CONCURRENCY RULE for meta["obstacles"]/["geofence"]/["facades"]: REPLACE,
+    never mutate. The reader hands out immutable snapshots, so each assignment
+    swaps in a complete new object (dict item assignment is GIL-atomic) and
+    run() sees the old or the new list, never a half-edited one. A corrupt
+    file keeps the previous snapshot and only sets meta["shapes_error"] — it
+    must never turn into "no obstacles, no geofence" mid-flight."""
+    changed = reader.reload()
+    snap = reader.snapshot()
+    # Sync whenever meta does not hold THIS snapshot (not only when the file
+    # just changed), so meta can never lag a snapshot the reader already has.
+    if changed or meta.get("obstacles") is not snap.obstacles:
+        changed = True
+        meta["obstacles"] = snap.obstacles
+        meta["geofence"] = snap.geofence
+        meta["facades"] = snap.facades
+        meta["shapes_sha"] = snap.sha
+        n_auto = sum(1 for o in snap.obstacles if o.get("origin") == "auto")
+        print(f"[shapes] reloaded ({why}): {len(snap.obstacles)} obstacle(s)"
+              f"{f' ({n_auto} auto)' if n_auto else ''}, "
+              f"{len(snap.facades)} facade(s), geofence "
+              f"{len(snap.geofence) if snap.geofence else 'none'} "
+              f"[{snap.sha}]")
+    if reader.error != meta.get("shapes_error"):
+        if reader.error:
+            print(f"[shapes] NOT reloaded: shapes.json {reader.error} — "
+                  f"keeping the previous {len(snap.obstacles)} obstacle(s); "
+                  f"Start is refused until it is fixed")
+        meta["shapes_error"] = reader.error
+    return changed
+
+
+def feed_meta(meta):
+    """The meta the 5 Hz GUI feed sends: everything EXCEPT the shape
+    geometry. Hundreds of auto-map polygons in one UDP datagram exceed the
+    ~64 KB limit, sendto fails, and the GUI loses drones and telemetry
+    entirely. The GUI reads geometry from its own store (it wrote the file)
+    and compares `shapes_sha` to know the two agree. clip_recorder keeps the
+    full `swarm_meta` (its own meta_source) — only this view is trimmed."""
+    view = dict(meta)            # one C-level copy, consistent across threads
+    obs = view.pop("obstacles", None) or []
+    fence = view.pop("geofence", None)
+    facades = view.pop("facades", None) or []
+    view.pop("start_shapes", None)
+    view["shapes_counts"] = {"obstacles": len(obs), "facades": len(facades),
+                             "fence_vertices": len(fence) if fence else 0}
+    return view
+
+
+# Prefilter margin on top of r0_obs (m): absorbs the equirectangular
+# approximation differences between obstacles_near's degree box and the
+# per-tick gps_to_local frame. obstacles_near is exact for any margin >= r0.
+OBSTACLE_PREFILTER_MARGIN_M = 2.0
+
+
+def drones_inside_obstacles(swarm, obstacles):
+    """[(drone_id, obstacle), ...] for every drone with a GPS fix that is
+    horizontally INSIDE an obstacle. Arming such a drone would fire the
+    β-agent's inside branch — a full ~6 m/s ejection toward the nearest edge,
+    at whatever altitude — so the arm edge refuses instead. Merged auto-map
+    blocks and filled courtyards make this likelier than it used to be."""
+    hits = []
+    for did, drone in sorted(swarm.drones.items()):
+        t = drone.telemetry
+        if (not t or t.get('sat_count', 0) < MIN_SAT_COUNT
+                or (t.get('lat') == 0 and t.get('lon') == 0)):
+            continue
+        lat, lon = t['lat'], t['lon']
+        for ob in obstacles_near(obstacles, lat, lat, lon, lon, 0.5):
+            if ob.get("kind") == "poly" and ob.get("vertices"):
+                inside = point_in_polygon(
+                    0.0, 0.0, polygon_to_ne(ob["vertices"], lat, lon))
+            else:
+                inside = (ob["lat_min"] <= lat <= ob["lat_max"]
+                          and ob["lon_min"] <= lon <= ob["lon_max"])
+            if inside:
+                hits.append((did, ob))
+                break
+    return hits
+
+
+def command_listener(swarming, meta, host, port, shapes_reader=None):
     """Receive GUI command datagrams (Start/Stop, gimbal slider, heading
     mode + point-inwards + stitch-offset controls, vertical-plane toggle +
-    gain, obstacle/geofence edits) over UDP.
+    gain, shapes-changed hints) over UDP.
 
     This thread NEVER touches ds_wrapper — it only mutates the shared `swarming`
     Event and the shared `meta` dict. The control loop (run) detects the edge /
     reads meta and performs the actual VS arm/disarm and gimbal set, so every
     hardware poke stays on the control-loop thread.
 
-    Shape edits also persist to `shapes_path` (atomic write) so they survive a
-    controller restart. CONCURRENCY RULE for meta["obstacles"]/meta["geofence"]/
-    meta["facades"]: REPLACE, never mutate — always assign a brand-new list (or
-    None) in a single statement. Dict item assignment is GIL-atomic, so run()
-    sees either the old or the new complete object, never a half-edited one. An
-    in-place .append() here would race the control loop's per-tick read.
+    Shapes: this controller never writes shapes.json any more (the GUI is the
+    single writer, shapes_sync.py). Any shape action just reloads the file via
+    `shapes_reader`; see apply_shapes_reload for the meta concurrency rule.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -862,6 +946,13 @@ def command_listener(swarming, meta, host, port, shapes_path=None):
             msg = json.loads(data.decode("utf-8"))
             action = (msg.get("action") or "").lower()
             if action == "start":
+                # The sha of the shapes the operator was LOOKING AT when they
+                # pressed Start (absent from an older GUI). run() checks it,
+                # against the file, at the arm edge. Stored before set() so
+                # the edge can never see a stale value.
+                if meta is not None:
+                    meta["start_shapes"] = {"given": "shapes_sha" in msg,
+                                            "sha": msg.get("shapes_sha")}
                 swarming.set()
                 print("[gui] START swarming")
             elif action == "stop":
@@ -945,156 +1036,17 @@ def command_listener(swarming, meta, host, port, shapes_path=None):
                                           "t": time.time()}
                     print(f"[gui] clip recording {action[len('record_'):]} "
                           f"requested")
-            elif action == "add_obstacle":
-                # GUI map drag: a lat/lon-axis-aligned rectangle given by two
-                # opposite corners. Validation/normalization is shared with
-                # swarm_gui.py (olfati_saber.normalize_obstacle).
-                if meta is None:
-                    continue
-                new_ob = normalize_obstacle(msg.get("lat1"), msg.get("lon1"),
-                                            msg.get("lat2"), msg.get("lon2"))
-                if new_ob is None:
-                    print("[gui] obstacle rejected: invalid or too small")
-                    continue
-                current = meta.get("obstacles") or []
-                if len(current) >= MAX_OBSTACLES:
-                    print(f"[gui] obstacle rejected: limit of "
-                          f"{MAX_OBSTACLES} reached")
-                    continue
-                new_ob["id"] = max([ob["id"] for ob in current] or [0]) + 1
-                meta["obstacles"] = current + [new_ob]   # replace, not mutate
-                if shapes_path:
-                    save_shapes(shapes_path, meta["obstacles"], meta.get("geofence"))
-                print(f"[gui] obstacle {new_ob['id']} added "
-                      f"({len(meta['obstacles'])} total)")
-            elif action == "add_building":
-                # GUI "Pick building": a real footprint resolved from the map
-                # click (building_footprint.py). Stored as a polygon obstacle,
-                # which ALSO carries its bounding box — see the compatibility
-                # contract in olfati_saber.py. The flock avoids the outline
-                # rather than a box around it; the box is only what an older
-                # reader of shapes.json falls back to.
-                if meta is None:
-                    continue
-                new_ob = normalize_polygon_obstacle(
-                    msg.get("vertices"), msg.get("label"), msg.get("source"))
-                if new_ob is None:
-                    print("[gui] building rejected: invalid outline")
-                    continue
-                current = meta.get("obstacles") or []
-                if len(current) >= MAX_OBSTACLES:
-                    print(f"[gui] building rejected: limit of "
-                          f"{MAX_OBSTACLES} reached")
-                    continue
-                new_ob["id"] = max([ob["id"] for ob in current] or [0]) + 1
-                meta["obstacles"] = current + [new_ob]   # replace, not mutate
-                if shapes_path:
-                    save_shapes(shapes_path, meta["obstacles"],
-                                meta.get("geofence"), meta.get("facades"))
-                print(f"[gui] building {new_ob['id']} added: "
-                      f"{new_ob.get('label', 'building')} "
-                      f"({len(new_ob['vertices'])} walls, "
-                      f"{len(meta['obstacles'])} obstacles total)")
-            elif action == "add_facade":
-                # One wall of a footprint, kept as a PLANAR inspection plane.
-                #
-                # NO LONGER INERT. run() reads meta["facades"] every tick and
-                # auto-picks the wall the formation is filming, whose standoff is
-                # published to the Unity stitcher. So adding one MID-FLIGHT can step
-                # the published scene plane — bounded to one deliberate transition by
-                # pick_facade's dwell, and announced on the console and the GUI chip,
-                # but real. It still repels nothing: a facade is a measurement
-                # surface, not a keep-out shape.
-                if meta is None:
-                    continue
-                pair = validate_facade(msg.get("p1"), msg.get("p2"))
-                if pair is None:
-                    print("[gui] facade rejected: not a wall")
-                    continue
-                current = meta.get("facades") or []
-                if len(current) >= MAX_FACADES:
-                    print(f"[gui] facade rejected: limit of "
-                          f"{MAX_FACADES} reached")
-                    continue
-                rec = {"id": max([f["id"] for f in current] or [0]) + 1,
-                       "p1": pair[0], "p2": pair[1]}
-                try:
-                    if msg.get("obstacle_id") is not None:
-                        rec["obstacle_id"] = int(msg["obstacle_id"])
-                except (TypeError, ValueError):
-                    pass
-                for key in ("label", "source"):
-                    if msg.get(key):
-                        rec[key] = str(msg[key])[:120]
-                meta["facades"] = current + [rec]        # replace, not mutate
-                if shapes_path:
-                    save_shapes(shapes_path, meta.get("obstacles") or [],
-                                meta.get("geofence"), meta["facades"])
-                print(f"[gui] facade {rec['id']} saved: "
-                      f"{rec.get('label', 'wall')} "
-                      f"(--set-plane-from-facade {rec['id']})")
-            elif action == "delete_facade":
-                if meta is None:
-                    continue
-                try:
-                    fa_id = int(msg.get("id"))
-                except (TypeError, ValueError):
-                    continue
-                current = meta.get("facades") or []
-                meta["facades"] = [f for f in current if f["id"] != fa_id]
-                if shapes_path:
-                    save_shapes(shapes_path, meta.get("obstacles") or [],
-                                meta.get("geofence"), meta["facades"])
-                print(f"[gui] facade {fa_id} deleted "
-                      f"({len(meta['facades'])} remain)")
-            elif action == "clear_facades":
-                if meta is None:
-                    continue
-                meta["facades"] = []
-                if shapes_path:
-                    save_shapes(shapes_path, meta.get("obstacles") or [],
-                                meta.get("geofence"), [])
-                print("[gui] all facades cleared")
-            elif action == "delete_obstacle":
-                if meta is None:
-                    continue
-                try:
-                    ob_id = int(msg.get("id"))
-                except (TypeError, ValueError):
-                    continue
-                current = meta.get("obstacles") or []
-                meta["obstacles"] = [ob for ob in current if ob["id"] != ob_id]
-                if shapes_path:
-                    save_shapes(shapes_path, meta["obstacles"], meta.get("geofence"))
-                print(f"[gui] obstacle {ob_id} deleted "
-                      f"({len(meta['obstacles'])} remain)")
-            elif action == "clear_obstacles":
-                if meta is None:
-                    continue
-                meta["obstacles"] = []
-                if shapes_path:
-                    save_shapes(shapes_path, [], meta.get("geofence"))
-                print("[gui] all obstacles cleared")
-            elif action == "set_geofence":
-                # GUI polygon: ordered [lat, lon] vertices. Replaces any
-                # existing fence. run() picks it up on its next tick — a drone
-                # already outside is braked and removed immediately.
-                if meta is None:
-                    continue
-                fence = validate_fence(msg.get("vertices"))
-                if fence is None:
-                    continue
-                meta["geofence"] = fence                 # replace, not mutate
-                if shapes_path:
-                    save_shapes(shapes_path, meta.get("obstacles") or [], fence)
-                print(f"[gui] geofence set ({len(fence)} vertices)")
-            elif action == "clear_geofence":
-                if meta is None:
-                    continue
-                meta["geofence"] = None
-                if shapes_path:
-                    save_shapes(shapes_path, meta.get("obstacles") or [], None)
-                print("[gui] geofence cleared")
+            elif action in SHAPE_ACTIONS:
+                # Every shape edit - the new reload_shapes hint and all the
+                # legacy per-shape actions an older GUI still sends - does ONE
+                # thing here: re-read shapes.json. The GUI is the single
+                # writer and saves BEFORE it sends anything, so the file
+                # already holds the edit; applying it here as well (as this
+                # controller used to) made a second writer, with its own ids,
+                # that could strip metadata and race the GUI's saves.
+                if shapes_reader is not None and meta is not None:
+                    apply_shapes_reload(shapes_reader, meta,
+                                        "gui %s" % action)
         except Exception:
             continue  # ignore malformed packets, keep listening
 
@@ -1147,7 +1099,7 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         stitch_ctrl=None, cmd_sender=None, identity_check=True,
         min_separation=DEFAULT_MIN_SEPARATION_M, avoid=None,
         plane_ctrl=None, max_alt=MAX_ALT_M, recorder=None,
-        pose_solver=None, img_stream=None):
+        pose_solver=None, img_stream=None, shapes_reader=None):
     print("\n--- Olfati-Saber Swarm Mode ---")
     print(f"  Drones: {sorted(swarm.drones.keys())}")
     print(f"  c_vm={olfati.c_vm}  r0_coh={olfati.r0_coh}  scale={olfati.scale}")
@@ -1198,6 +1150,18 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
     last_t = time.time()
     last_print = 0.0
     no_fix_warned = set()
+
+    def refuse_start(reason, event):
+        """Every arm-edge refusal goes through here: console, flight log, and
+        meta["start_refused"] so the GUI can SAY why Start did nothing (it
+        used to just re-enable the button)."""
+        print(f"[swarm] REFUSING TO ARM: {reason}")
+        if logger:
+            logger.log_drone_command(0, "EVENT", cmd=event)
+        if meta is not None:
+            meta["start_refused"] = {"reason": reason, "event": event,
+                                     "t": time.time()}
+        swarming.clear()
     # Geofence breach bookkeeping. `removed` = drone ids braked + VS-disabled
     # after crossing outside the fence; they get no commands and are not
     # neighbours until swarming is stopped and started again (cleared on the
@@ -1273,13 +1237,40 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
             # operator input and no way to steer them clear of trouble.
             # --dry-run skips the gate (desk testing, nothing flies).
             if js is None and not dry_run:
-                print("[swarm] REFUSING TO ARM: no joystick input — start "
-                      "readController.py / reconnect the controller, then "
-                      "press Start again")
-                if logger:
-                    logger.log_drone_command(0, "EVENT",
-                                             cmd="START_REFUSED_NO_JOYSTICK")
-                swarming.clear()
+                refuse_start("no joystick input — start readController.py / "
+                             "reconnect the controller, then press Start "
+                             "again", "START_REFUSED_NO_JOYSTICK")
+                time.sleep(0.02)
+                continue
+            # Shapes gate: arm only while this controller is flying exactly
+            # the shapes the operator is looking at. Re-reads the file (so a
+            # lost reload hint costs nothing), refuses on a corrupt file, and
+            # refuses when the GUI's rendered sha differs from the disk.
+            if shapes_reader is not None:
+                apply_shapes_reload(shapes_reader, meta or {}, "start check")
+                st = (meta or {}).get("start_shapes") or {}
+                ok_shapes, why = shapes_reader.check_for_start(
+                    st.get("given", False), st.get("sha"))
+                if not ok_shapes:
+                    refuse_start(why, "START_REFUSED_SHAPES")
+                    time.sleep(0.02)
+                    continue
+                if not st.get("given"):
+                    print("[swarm] note: this GUI predates shape sync — "
+                          "Start checked against shapes.json only")
+            # Inside-obstacle gate: never arm a drone that sits inside an
+            # obstacle column (it would be ejected at ~6 m/s at once).
+            inside = drones_inside_obstacles(
+                swarm, (meta or {}).get("obstacles") or [])
+            if inside:
+                desc = ", ".join(
+                    "drone %s in obstacle #%s%s" % (
+                        did, ob.get("id"),
+                        (" (%s)" % ob["label"]) if ob.get("label") else "")
+                    for did, ob in inside)
+                refuse_start(desc + " — remove or reshape that obstacle in "
+                             "the GUI, or move the drone",
+                             "START_REFUSED_INSIDE_OBSTACLE")
                 time.sleep(0.02)
                 continue
             # A running rotation check must not overlap the swarm arming
@@ -1293,10 +1284,11 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
             if identity_check and cmd_sender is not None and not dry_run:
                 print("[swarm] verifying command<->telemetry identity...")
                 if not run_identity_check(swarm, cmd_sender, logger):
-                    print("[swarm] REFUSING TO ARM: fix the DroneIPs order / "
-                          "server slots (or relaunch with --no-identity-check "
-                          "to override) and press Start again")
-                    swarming.clear()
+                    refuse_start("command<->telemetry identity mismatch — fix "
+                                 "the DroneIPs order / server slots (or "
+                                 "relaunch with --no-identity-check to "
+                                 "override) and press Start again",
+                                 "START_REFUSED_IDENTITY")
                     time.sleep(0.02)
                     continue
             # Arm VS. Seed heading from a drone with a fix, and the shared
@@ -1325,6 +1317,8 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
                       f"(re-admitting drones {sorted(removed)})")
                 removed.clear()
             pending_disable.clear()
+            if meta is not None:
+                meta["start_refused"] = None
             js_watch.arm(js)
             swarm.enable_vs_all()
             vs_on = True
@@ -1689,8 +1683,25 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         # drone positions above, so shapes and drones always share one frame
         # no matter how the ref drifts with the swarm. Cheap (a few
         # gps_to_local calls). The meta lists are replaced whole by
-        # command_listener (never mutated), so reading them here is safe.
-        obstacles = (meta or {}).get("obstacles") or []
+        # apply_shapes_reload (never mutated), so reading them here is safe.
+        #
+        # Prefilter first: with an auto-built obstacle map there can be
+        # hundreds of buildings on file, and only the ones near the swarm can
+        # exert any force. obstacles_near keeps every obstacle whose stored
+        # bbox comes within r0_obs (+ margin) of the swarm's own lat/lon box -
+        # exact for avoidance, and four float comparisons per obstacle instead
+        # of a gps_to_local per vertex. The geofence is never filtered.
+        all_obstacles = (meta or {}).get("obstacles") or []
+        if all_obstacles:
+            r0_m = (avoid.r0_obs * avoid.scale) if avoid is not None else 6.0
+            fix_lats = [t['lat'] for _, t in fixes]
+            fix_lons = [t['lon'] for _, t in fixes]
+            obstacles = obstacles_near(
+                all_obstacles, min(fix_lats), max(fix_lats),
+                min(fix_lons), max(fix_lons),
+                r0_m + OBSTACLE_PREFILTER_MARGIN_M)
+        else:
+            obstacles = all_obstacles
         fence = (meta or {}).get("geofence")
         # Partition by kind. A polygon obstacle (a picked building footprint)
         # ALSO carries a bounding box for old readers, so it satisfies both
@@ -2344,10 +2355,13 @@ def main():
                          "m/s at contact).")
     ap.add_argument("--shapes-file", default=DEFAULT_SHAPES_FILE,
                     metavar="PATH",
-                    help="JSON file the GUI-drawn obstacles/geofence persist "
-                         f"to (default {DEFAULT_SHAPES_FILE}; relative paths "
-                         "resolve against this script's directory). Loaded "
-                         "at startup, rewritten on every edit.")
+                    help="JSON file the obstacles/geofence/facades are read "
+                         f"from (default {DEFAULT_SHAPES_FILE}; relative paths "
+                         "resolve against this script's directory). READ-ONLY "
+                         "here: swarm_gui.py is its single writer; this "
+                         "controller reloads it on the GUI's hint and re-checks "
+                         "it at every swarming Start. Keep it matching "
+                         "swarm_gui.py --shapes-file.")
     ap.add_argument("--dry-run", action="store_true",
                     help="Print VS commands but do not send to drones")
     ap.add_argument("--no-gui", action="store_true",
@@ -2823,14 +2837,24 @@ def main():
     if not os.path.isabs(shapes_path):
         shapes_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), shapes_path)
-    obstacles, geofence = load_shapes(shapes_path)
-    facades = load_facades(shapes_path)
+    # Read-only: the GUI (swarm_gui.py) is the single writer of this file.
+    shapes_reader = ShapesReader(shapes_path)
+    shapes_snap = shapes_reader.snapshot()
+    obstacles = shapes_snap.obstacles
+    geofence = shapes_snap.geofence
+    facades = shapes_snap.facades
     n_poly = sum(1 for ob in obstacles if ob.get("kind") == "poly")
+    n_auto = sum(1 for ob in obstacles if ob.get("origin") == "auto")
     print(f"  Shapes: {len(obstacles)} obstacle(s)"
-          f"{f' ({n_poly} building footprint(s))' if n_poly else ''}, "
+          f"{f' ({n_poly} building footprint(s))' if n_poly else ''}"
+          f"{f' ({n_auto} from the auto map)' if n_auto else ''}, "
           f"{len(facades)} facade(s), "
           f"geofence {'with ' + str(len(geofence)) + ' vertices' if geofence else 'none'} "
           f"({shapes_path})")
+    if shapes_reader.error:
+        print(f"  WARNING: shapes.json {shapes_reader.error} — swarming Start "
+              f"is REFUSED until the file is fixed (the GUI restores its "
+              f".bak when it starts)")
 
     # Always instantiated: the GUI can switch heading modes at runtime, so
     # both controllers must exist even when starting in manual mode. run()
@@ -2894,13 +2918,23 @@ def main():
             "c": olfati.c,
             "delta": olfati.delta,
         },
-        # Virtual obstacles + geofence, seeded from shapes.json and then owned
-        # by the GUI (command_listener replaces the lists wholesale on every
-        # edit and persists them; run() converts to local metres each tick).
+        # Virtual obstacles + geofence, read from shapes.json (written only by
+        # the GUI). apply_shapes_reload replaces the lists wholesale when the
+        # GUI's reload hint arrives; run() prefilters + converts them each
+        # tick. They are NOT sent to the GUI over the 5 Hz feed (feed_meta
+        # below) — only shapes_sha is, which the GUI compares with its own.
         # "removed" is the live list of geofence-breached (VS-disabled) drone
         # ids, refreshed each tick by run() for the GUI's FENCED OUT badges.
         "obstacles": obstacles,
         "geofence": geofence,
+        "shapes_sha": shapes_snap.sha,
+        "shapes_error": shapes_reader.error,
+        "shapes_path": shapes_path,
+        # Arm-edge bookkeeping: what the GUI showed when Start was pressed
+        # (command_listener), and why the last Start was refused, if it was
+        # (every refusal path sets it; the GUI shows it as a chip).
+        "start_shapes": None,
+        "start_refused": None,
         # PLANAR inspection walls picked off a building footprint. READ EVERY TICK
         # by run(), which auto-picks the one the formation is filming and publishes
         # its standoff to the Unity stitcher (see _announce_scene_plane). They repel
@@ -2918,7 +2952,7 @@ def main():
     swarming = threading.Event()   # cleared = held (do nothing); set = flocking
     threading.Thread(target=command_listener,
                      args=(swarming, swarm_meta, args.cmd_host, args.cmd_port,
-                           shapes_path),
+                           shapes_reader),
                      daemon=True, name="GuiCommandListener").start()
 
     gui_feed = None
@@ -2927,7 +2961,9 @@ def main():
             source=swarm.get_all_telemetry,
             stats_source=lambda: {did: {"send_hz": d.send_hz(), "recv_hz": d.recv_hz()}
                                   for did, d in swarm.drones.items()},
-            meta_source=lambda: swarm_meta,
+            # Geometry-free view: hundreds of obstacles in one 5 Hz datagram
+            # would exceed the UDP limit and black the GUI out entirely.
+            meta_source=lambda: feed_meta(swarm_meta),
             host=args.gui_host, port=args.gui_port)
         gui_feed.start()
         print(f"  GUI telemetry feed -> {args.gui_host}:{args.gui_port} "
@@ -2945,7 +2981,8 @@ def main():
             # the standoff must be measured in (and latches it), the publisher owns
             # the mapping it is written to. Passed as arguments rather than through
             # swarm_meta, which TelemetryFeedPublisher JSON-encodes at 5 Hz.
-            pose_solver=pose_solver, img_stream=img_stream)
+            pose_solver=pose_solver, img_stream=img_stream,
+            shapes_reader=shapes_reader)
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:
