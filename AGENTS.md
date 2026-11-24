@@ -2,6 +2,9 @@
 
 This file provides guidance to AI coding agents when working with code in this repository.
 
+**Task list:** open work lives in [`TODO.md`](TODO.md). Read it before starting a task, and
+tick or update the matching item in the same change that completes or advances it.
+
 ## What this repo is
 
 A DJI drone-swarm control system. A PC operator drives one or more DJI Mini 3 Pro
