@@ -759,6 +759,10 @@ drone_pitch:drone_roll:drone_yaw:vx:vy:vz:waypoint_done:value_check:vs_on_off
 ```
 In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400]`
 (1920×1080), telemetry string starts at offset **3110408**.
+`parse_telemetry` rejects a sample with any non-finite field (Python's `float()` accepts
+`NaN`/`inf`, and one NaN lat/lon poisons the swarm's shared reference point), so
+`DroneController` keeps the last good one; `set_velocity` turns a non-finite velocity or yaw
+rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for diagnostics only.
 
 ## Critical gotchas
 
@@ -916,8 +920,10 @@ In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400
   `swarm_flocking.py` probes this at startup and on every swarming Start
   (`run_identity_check`: an inert `IDCHECK:` marker is sent through the server's per-slot
   MQTT path while the per-IP command connections subscribe to `MQTTWayPoints` and watch
-  where it lands), auto-remaps by pointing `DroneController.telemetry_slot` at the right
-  server slot (GUI/logs/flocking all follow), and refuses to arm when unresolvable
+  where it lands), auto-remaps through `DroneController.set_telemetry_slot` (GUI/logs/flocking all follow;
+  it also drops the sample held from the old slot and any fetch in flight across the
+  remap, which otherwise made two drones report one aircraft and tripped min-separation
+  at 0.00 m on the first Start after an RC re-plug), and refuses to arm when unresolvable
   (`--no-identity-check` / `IdentityCheck` config key to override). **Auto-discovery mode
   (empty `DroneIPs`, the script default) sidesteps the dual source entirely**: RC IPs are
   read off the running server and bound to slots by the same probe, so drone id = server

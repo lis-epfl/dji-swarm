@@ -205,6 +205,9 @@ DEFAULT_MIN_SEPARATION_M = 3.0
 # an RC broker. The server's fallback send path takes ~220 ms per command
 # (connect -> publish -> disconnect); 2 s absorbs a slow broker comfortably.
 IDCHECK_TIMEOUT_S = 2.0
+# After an identity remap, how long to wait for each remapped drone's first
+# sample from its new slot (a fetch is ~50 ms at 20 Hz).
+REMAP_TELEMETRY_WAIT_S = 1.0
 
 # Pre-flight link scan: how long to wait for every RC's LINKDIAG answer. Longer
 # than the identity probe because the app answers only after five separate
@@ -517,8 +520,21 @@ def run_identity_check(swarm, cmd_sender, logger=None, timeout=IDCHECK_TIMEOUT_S
     for slot, did in sorted(slot_to_cmd.items()):
         ctrl = swarm.drones[did]
         if ctrl.telemetry_slot != slot:
-            ctrl.telemetry_slot = slot
+            # Also drops the sample held from the old slot (see
+            # DroneController.set_telemetry_slot).
+            ctrl.set_telemetry_slot(slot)
             remapped.append((did, slot))
+
+    # The remapped drones now hold no telemetry. Give their threads a moment
+    # to fetch from the new slot, so the Start that follows seeds the shared
+    # heading/altitude from every drone. A drone still empty after this is
+    # just skipped by the control loop until its first sample, as with any
+    # drone that has no telemetry yet.
+    if remapped:
+        deadline = time.monotonic() + REMAP_TELEMETRY_WAIT_S
+        while (time.monotonic() < deadline and
+               any(not swarm.drones[did].telemetry for did, _ in remapped)):
+            time.sleep(0.02)
 
     if remapped:
         print("[idcheck] MISMATCH DETECTED and corrected — server slot order "

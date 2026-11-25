@@ -7,9 +7,11 @@ swarm_flocking.py and joystick_controller.py import ds_wrapper at module
 level, so they are imported here through the inert bench stub (no fleet, no
 threads: any wrapper call would raise). Covered:
 
-- joystick_controller: telemetry parsing on malformed input, the yaw
-  heading-hold clamp and deadband, the target-heading anti-windup across the
-  +-180 wrap, and DroneController.set_velocity's clamps;
+- joystick_controller: telemetry parsing on malformed and non-finite input
+  (the last good sample is kept), the identity remap dropping the old slot's
+  sample and any fetch in flight across it, the yaw heading-hold clamp and
+  deadband, the target-heading anti-windup across the +-180 wrap, and
+  DroneController.set_velocity/set_gimbal's clamps and non-finite refusal;
 - swarm_flocking: spacing map, swarm mean heading across the wrap, the
   geometry-free GUI feed (and that a full 400-obstacle map still fits one
   datagram), the inside-obstacle arm gate, the shapes reload rule (a corrupt
@@ -104,6 +106,56 @@ def check_parse_telemetry(rep):
     # Extra trailing fields are tolerated (the app may grow the string).
     rep.check(jc.parse_telemetry(telem_bytes(GOOD + ["9"])) is not None,
               "parse_telemetry rejected a string with an extra field")
+    # Non-finite values parse as floats in Python; the flight parser must
+    # reject the sample (one NaN lat poisons the swarm's reference point).
+    for idx in (0, 1, 2, 3, 6, 11, 15):
+        for val in ("NaN", "nan", "Infinity", "-inf"):
+            f = list(GOOD)
+            f[idx] = val
+            out = jc.parse_telemetry(telem_bytes(f), drone_id=99)
+            if out is not None:
+                rep.fail("parse_telemetry accepted %s in field %d" % (val, idx))
+            un = jc.parse_telemetry_unchecked(telem_bytes(f))
+            if un is None or not jc.nonfinite_fields(un):
+                rep.fail("parse_telemetry_unchecked hid %s in field %d "
+                         "(the hardware check relies on seeing it)" % (val, idx))
+
+
+def check_telemetry_keeps_last_good(rep):
+    d = jc.DroneController(1)
+    feed = [telem_bytes(GOOD)]
+    d.get_image_and_telemetry = lambda: feed[0]
+    d.update_telemetry()
+    good = d.telemetry
+    f = list(GOOD)
+    f[0] = "NaN"
+    feed[0] = telem_bytes(f)
+    rep.check(d.update_telemetry() is None and d.telemetry is good,
+              "a NaN sample replaced the last good telemetry")
+
+
+def check_remap_clears_telemetry(rep):
+    d = jc.DroneController(2)
+    d.get_image_and_telemetry = lambda: telem_bytes(GOOD)
+    d.update_telemetry()
+    rep.check(bool(d.telemetry), "setup: no telemetry after a good fetch")
+    d.set_telemetry_slot(3)
+    rep.check(d.telemetry_slot == 3 and d.telemetry == {},
+              "a remap kept the old slot's sample (%s, slot %s)"
+              % (bool(d.telemetry), d.telemetry_slot))
+    # A fetch in flight across a remap came from the old slot: discard it.
+    def remapped_mid_fetch():
+        d.set_telemetry_slot(4)
+        return telem_bytes(GOOD)
+    d.get_image_and_telemetry = remapped_mid_fetch
+    rep.check(d.update_telemetry() is None and d.telemetry == {},
+              "a fetch that straddled a remap was kept")
+    d.get_image_and_telemetry = lambda: telem_bytes(GOOD)
+    rep.check(d.update_telemetry() is not None and d.telemetry,
+              "the first fetch after a remap was discarded")
+    # Re-setting the same slot is not a remap: keep the sample.
+    d.set_telemetry_slot(4)
+    rep.check(bool(d.telemetry), "setting the same slot cleared telemetry")
 
 
 def check_heading_hold(rep):
@@ -163,6 +215,22 @@ def check_set_velocity(rep):
     d.set_velocity(1.5, -2.0, -12.5, 12.0)
     rep.check((d.pitch, d.roll, d.yaw, d.throttle) == (1.5, -2.0, -12.5, 12.0),
               "set_velocity altered an in-range command")
+    nan, inf = float("nan"), float("inf")
+    for bad in (nan, inf, -inf):
+        d.set_velocity(1.5, -2.0, -12.5, 12.0)
+        d.set_velocity(bad, bad, bad, bad)
+        rep.check((d.pitch, d.roll, d.yaw, d.throttle) == (0.0, 0.0, 0.0, 12.0),
+                  "set_velocity(%r x4) gave %s, expected hover at the held "
+                  "altitude (0, 0, 0, 12)" % (bad, (d.pitch, d.roll, d.yaw,
+                                                    d.throttle)))
+    d.set_gimbal(-45.0, 0.0)
+    d.set_gimbal(nan, inf)
+    rep.check((d.gimbal_pitch, d.gimbal_yaw) == (-45.0, 0.0),
+              "set_gimbal accepted a non-finite angle")
+    rep.check(all(math.isfinite(v) for v in (d.pitch, d.roll, d.yaw,
+                                             d.throttle, d.gimbal_pitch,
+                                             d.gimbal_yaw)),
+              "a non-finite value reached the VS: fields")
 
 
 # ------------------------------------------------------------ swarm_flocking
@@ -433,7 +501,8 @@ def check_trailer(rep):
         mm.close()
 
 
-CHECKS = [check_parse_telemetry, check_heading_hold, check_target_heading,
+CHECKS = [check_parse_telemetry, check_telemetry_keeps_last_good,
+          check_remap_clears_telemetry, check_heading_hold, check_target_heading,
           check_set_velocity, check_spacing_and_heading, check_feed,
           check_inside_gate, check_shapes_reload, check_rotation_verdicts,
           check_degenerate, check_parse_scan, check_trailer]

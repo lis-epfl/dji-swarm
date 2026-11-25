@@ -99,7 +99,9 @@ def sample_slot(w, jc, slot, out):
         rec["strings"].add(raw)
         rec["images"].add(hashlib.md5(bytes(data[:jc.TELEMETRY_OFFSET:997]))
                           .hexdigest())
-        t = jc.parse_telemetry(data)
+        # Unchecked: the flight parser rejects non-finite samples outright,
+        # and this check exists to report them.
+        t = jc.parse_telemetry_unchecked(data)
         if t:
             rec["parsed"] += 1
             rec["last"] = t

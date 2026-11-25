@@ -44,7 +44,7 @@ advances a task. Don't delete finished items; tick them.
 - [ ] Check automated motor start
 - [ ] Create synchronised takeoff
 - [ ] Update the flocking algorithm to match `vr_swarm_simulation`
-- [ ] Reject non-finite telemetry. Found by the pre-flight bench on 2026-11-25
+- [x] Reject non-finite telemetry. Found by the pre-flight bench on 2026-11-25
       (`sitl_flight`, "garbled telemetry"):
       - `parse_telemetry` accepts `NaN`, and one NaN lat/lon from one drone poisons the
         swarm's shared reference point.
@@ -54,7 +54,19 @@ advances a task. Don't delete finished items; tick them.
       - A NaN heading yaws that drone at the 40 deg/s clamp while it lasts.
       - Suggested fix: drop non-finite samples in `parse_telemetry` (keep the last good one),
         and make `set_velocity` refuse non-finite input.
-- [ ] Clear stale telemetry when the identity probe remaps a drone. Found by the pre-flight
+      - 2026-11-25: fixed (`joystick_controller.py`), not yet flown.
+        - `parse_telemetry` returns None for a sample with any NaN/inf field, so
+          `update_telemetry` keeps the last good one. It prints a warning, at most once per
+          5 s per drone and field set. None of the 88 flight logs on file has a non-finite
+          value in any field, so rejecting the whole sample costs nothing.
+        - `set_velocity`: a non-finite velocity or yaw rate becomes 0, and a non-finite
+          altitude keeps the previous one (0 would mean "descend"). `set_gimbal` ignores
+          non-finite angles, because "nan" in a `VS:` string makes the app drop the command.
+        - `parse_telemetry_unchecked` keeps the old behaviour for the `-Hardware` bench
+          check, which reports non-finite fields from real RCs.
+        - Bench: new unit checks; `sitl_flight` passes; full default tier `28 PASS, 0 WARN,
+          0 SKIP, 0 FAIL in 78 s`.
+- [x] Clear stale telemetry when the identity probe remaps a drone. Found by the pre-flight
       bench on 2026-11-25 (`sitl_flight`, "re-cross-wired Start"):
       - A remap on the Start edge leaves each drone holding a sample from its OLD slot for
         one fetch.
@@ -63,6 +75,15 @@ advances a task. Don't delete finished items; tick them.
         the first press.
       - Suggested fix: clear `telemetry` on remap, and discard a fetch whose slot changed
         while it was in flight.
+      - 2026-11-25: fixed as suggested, not yet flown.
+        - `DroneController.set_telemetry_slot` changes the slot, clears `telemetry` and bumps
+          a generation counter. `update_telemetry` drops a fetch that started under an older
+          generation, and a lock makes the check and the store atomic.
+        - `run_identity_check` uses it, then waits up to 1 s (`REMAP_TELEMETRY_WAIT_S`) for
+          each remapped drone's first fresh sample, so Start seeds the heading and altitude
+          from every drone.
+        - Bench: new unit checks; in `sitl_flight` the re-cross-wired Start now remaps,
+          arms and keeps flying with no failsafe.
 
 ## Ground tests
 
@@ -90,6 +111,7 @@ advances a task. Don't delete finished items; tick them.
           - `-Hardware` has only been run without a server (it fails fast and clearly).
         - **Red on purpose:** the simulated flight fails on the two Software items above
           (NaN telemetry, stale telemetry after a remap) until they are fixed.
+          - 2026-11-25: both fixed; the simulated flight passes.
 - [ ] Run `.\dji-bench.ps1 -Hardware` with the fleet powered on the ground (elevated
       terminal, DroneSwarmServer up, no controller running); it has never met real RCs.
 - [ ] Test the interface (`swarm_gui.py`)

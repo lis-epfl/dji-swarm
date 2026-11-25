@@ -39,6 +39,7 @@ Telemetry format (from getImageAndTelemetryData, after image bytes):
 """
 
 import argparse
+import math
 import time
 import threading
 from collections import deque
@@ -198,8 +199,11 @@ def integrate_target_heading(target_yaw, ff_rate, dt, current_heading):
     return target_yaw
 
 
-def parse_telemetry(raw_data):
-    """Parse telemetry from the image+telemetry data array returned by ds_wrapper."""
+def parse_telemetry_unchecked(raw_data):
+    """Parse the telemetry string as-is, non-finite values included.
+
+    Only for diagnostics that want to SEE a garbled field (the bench's
+    read-only hardware check). Anything that flies uses parse_telemetry()."""
     try:
         telemetry_str = bytearray(raw_data[TELEMETRY_OFFSET:]).decode().strip('\x00')
         parts = telemetry_str.split(':')
@@ -225,6 +229,57 @@ def parse_telemetry(raw_data):
             }
     except Exception as e:
         print(f"Telemetry parse error: {e}")
+    return None
+
+
+def _finite(v):
+    """True for a real, finite number (not NaN, not +-inf, not None)."""
+    try:
+        return math.isfinite(v)
+    except TypeError:
+        return False
+
+
+def nonfinite_fields(t):
+    """Names of the float fields of a parsed sample that are NaN or +-inf."""
+    return [k for k, v in t.items()
+            if isinstance(v, float) and not math.isfinite(v)]
+
+
+# Rate limit for the non-finite warning: one line per drone and field set per
+# this many seconds, so an aircraft streaming garbage cannot flood the console.
+NONFINITE_WARN_S = 5.0
+_nonfinite_warned = {}    # (drone_id, fields) -> [last_print_monotonic, suppressed]
+
+
+def parse_telemetry(raw_data, drone_id=None):
+    """Parse telemetry from the image+telemetry data array returned by ds_wrapper.
+
+    Returns None for a malformed string AND for a sample with any non-finite
+    field. Python's float() accepts "NaN"/"inf", and one NaN lat/lon poisons
+    the swarm's shared reference point (every drone's position goes NaN),
+    while a NaN heading yaws that drone at the rate clamp. Rejecting the whole
+    sample makes DroneController.update_telemetry keep the last good one.
+    88 flight logs on file carry no non-finite value in any field, so no
+    aircraft relies on one being let through."""
+    t = parse_telemetry_unchecked(raw_data)
+    if t is None:
+        return None
+    bad = nonfinite_fields(t)
+    if not bad:
+        return t
+    now = time.monotonic()
+    # Keyed by the field set too, so a different fault is reported at once.
+    rec = _nonfinite_warned.setdefault((drone_id, tuple(bad)), [None, 0])
+    if rec[0] is None or now - rec[0] >= NONFINITE_WARN_S:
+        extra = (f" ({rec[1]} more since the last report)" if rec[1] else "")
+        who = f"drone {drone_id}" if drone_id is not None else "telemetry"
+        print(f"[{who}] non-finite telemetry rejected "
+              f"({', '.join(bad)}), keeping the last good sample{extra}",
+              flush=True)
+        rec[0], rec[1] = now, 0
+    else:
+        rec[1] += 1
     return None
 
 
@@ -280,9 +335,15 @@ class DroneController:
         # check (swarm_flocking.run_identity_check) rewrites it when the
         # server's slot order turns out not to match DroneIPs, so telemetry,
         # logs, the GUI and the flocking loop all keep referring to the same
-        # physical aircraft the commands go to. Plain int, safe to reassign
-        # while the telemetry thread runs.
+        # physical aircraft the commands go to. Change it ONLY through
+        # set_telemetry_slot(), which also drops the old slot's sample.
         self.telemetry_slot = drone_id
+        # Bumped by every set_telemetry_slot(); a fetch that started under an
+        # older generation is discarded (it came from the previous slot).
+        # _slot_lock makes "check generation + store sample" atomic against a
+        # remap from another thread.
+        self._slot_gen = 0
+        self._slot_lock = threading.Lock()
 
         # Current joystick state
         self.pitch = 0.0       # forward/back velocity m/s (-15 to 15)
@@ -370,16 +431,56 @@ class DroneController:
         roll:     right (+) / left (-) m/s        (world east  in GROUND mode)
         yaw:      yaw RATE deg/s (DJI VS angular-velocity yaw mode; + = CW)
         throttle: target altitude in meters
+
+        Non-finite input is refused: Python's max/min do not clamp NaN (they
+        turned a NaN velocity into +15 m/s and a NaN yaw rate into the +40
+        deg/s clamp). A non-finite velocity or yaw rate becomes 0 (hover / hold
+        heading); a non-finite altitude keeps the previous one, because 0 here
+        means "descend to the takeoff point".
         """
-        self.pitch = max(-15, min(15, pitch))
-        self.roll = max(-15, min(15, roll))
-        self.yaw = max(-MAX_YAW_RATE_DEG_S, min(MAX_YAW_RATE_DEG_S, yaw))
-        self.throttle = max(0, throttle)
+        bad = [name for name, v in (("pitch", pitch), ("roll", roll),
+                                    ("yaw", yaw), ("throttle", throttle))
+               if not _finite(v)]
+        if bad:
+            self._warn_nonfinite_cmd(bad)
+        self.pitch = max(-15, min(15, pitch)) if _finite(pitch) else 0.0
+        self.roll = max(-15, min(15, roll)) if _finite(roll) else 0.0
+        self.yaw = (max(-MAX_YAW_RATE_DEG_S, min(MAX_YAW_RATE_DEG_S, yaw))
+                    if _finite(yaw) else 0.0)
+        if _finite(throttle):
+            self.throttle = max(0, throttle)
 
     def set_gimbal(self, pitch, yaw=0):
-        """Set gimbal angles in degrees."""
-        self.gimbal_pitch = pitch
-        self.gimbal_yaw = yaw
+        """Set gimbal angles in degrees. A non-finite angle keeps the previous
+        one: "nan" in a VS: string makes the app drop the whole command."""
+        if _finite(pitch):
+            self.gimbal_pitch = pitch
+        if _finite(yaw):
+            self.gimbal_yaw = yaw
+
+    def _warn_nonfinite_cmd(self, fields):
+        now = time.monotonic()
+        last = getattr(self, "_nonfinite_cmd_t", None)
+        if last is None or now - last >= NONFINITE_WARN_S:
+            self._nonfinite_cmd_t = now
+            print(f"[drone {self.drone_id}] non-finite command refused "
+                  f"({', '.join(fields)}): velocity/yaw -> 0, altitude held",
+                  flush=True)
+
+    def set_telemetry_slot(self, slot):
+        """Point this drone at another DroneSwarmServer slot (identity remap).
+
+        Clears the held sample, which came from the OLD slot: kept, it made two
+        drones report the same aircraft for one fetch after a swap, and the
+        min-separation failsafe stopped the swarm at 0.00 m on the first Start
+        after an RC re-plug. A fetch already in flight from the old slot is
+        discarded by update_telemetry()."""
+        with self._slot_lock:
+            if slot == self.telemetry_slot:
+                return
+            self.telemetry_slot = slot
+            self._slot_gen += 1
+            self.telemetry = {}
 
     def send_hz(self):
         """Measured rate (Hz) at which VS commands are actually being sent."""
@@ -417,11 +518,19 @@ class DroneController:
         return w.getImageAndTelemetryData(self.telemetry_slot)
 
     def update_telemetry(self):
-        """Fetch and parse the latest telemetry."""
+        """Fetch and parse the latest telemetry.
+
+        A sample that fails to parse or carries a non-finite field leaves the
+        previous one in place. A fetch whose slot was remapped while it was in
+        flight is discarded (returns None)."""
+        gen = self._slot_gen
         data = self.get_image_and_telemetry()
-        t = parse_telemetry(data)
+        t = parse_telemetry(data, self.drone_id)
         if t:
-            self.telemetry = t
+            with self._slot_lock:
+                if gen != self._slot_gen:
+                    return None
+                self.telemetry = t
             if self.logger:
                 self.logger.log_telemetry(self.drone_id, t)
             # One try/except PER sink: frame publishing is non-critical, and a
