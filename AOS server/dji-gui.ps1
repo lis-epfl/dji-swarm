@@ -34,7 +34,10 @@ param(
     [switch]$NoBuildingLookup,
     # Folder for the downloaded LiDAR/terrain tiles, cadastral footprints and
     # prepared sites (default: geodata_cache\ next to swarm_gui.py).
-    [string]$GeodataCache
+    [string]$GeodataCache,
+    # Print the swarm_gui.py command line as one PRINTARGS_JSON: line and open
+    # nothing (the pre-flight bench checks it against the script's flags).
+    [switch]$PrintArgs
 )
 
 $HttpHost = if ($Lan) { "0.0.0.0" } else { "127.0.0.1" }
@@ -43,7 +46,13 @@ if ($Offline -or $NoBuildingLookup) { $Extra += " --offline" }
 # Single-quoted so a path with spaces survives the double-quoted -Command.
 if ($GeodataCache) { $Extra += " --geodata-cache '$GeodataCache'" }
 
+$GuiCmd = "python swarm_gui.py --http-host $HttpHost --http-port $HttpPort --open$Extra"
+if ($PrintArgs) {
+    Write-Output ("PRINTARGS_JSON:" + (@{ gui = $GuiCmd } | ConvertTo-Json -Compress))
+    return
+}
+
 wt.exe --size 240,60 `
   new-tab --title "swarm-gui" `
     -d "C:\Users\jarvis\Documents\DJI_Swarm\AOS server" `
-    PowerShell -NoExit -Command "python swarm_gui.py --http-host $HttpHost --http-port $HttpPort --open$Extra"
+    PowerShell -NoExit -Command "$GuiCmd"

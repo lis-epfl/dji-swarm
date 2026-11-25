@@ -25,6 +25,10 @@ advances a task. Don't delete finished items; tick them.
           - Check the GUI in a browser.
           - Run a `dji-flocking.ps1 --dry-run` with drones on the ground (sync chip, Start
             gates).
+            - 2026-11-25: that step cannot run as written. `dji-flocking.ps1` has no dry-run
+              switch, and `--dry-run` still streams `VS:` and sends `ENABLE_VS` on Start (see
+              CLAUDE.md). The pre-flight bench's simulated flight now covers the sync and the
+              Start gates; `.\dji-bench.ps1 -Hardware` is the read-only ground check.
           - Fly it.
 - [ ] Height-aware obstacle avoidance (Phase 2 of the obstacle map), ONLY after Phase 1 has
       flown.
@@ -40,9 +44,54 @@ advances a task. Don't delete finished items; tick them.
 - [ ] Check automated motor start
 - [ ] Create synchronised takeoff
 - [ ] Update the flocking algorithm to match `vr_swarm_simulation`
+- [ ] Reject non-finite telemetry. Found by the pre-flight bench on 2026-11-25
+      (`sitl_flight`, "garbled telemetry"):
+      - `parse_telemetry` accepts `NaN`, and one NaN lat/lon from one drone poisons the
+        swarm's shared reference point.
+      - `DroneController.set_velocity`'s `max(-15, min(15, v))` turns NaN into +15. With no
+        geofence drawn, every drone was commanded 21.2 m/s (15 north + 15 east). With a
+        geofence, every drone is fenced out instead.
+      - A NaN heading yaws that drone at the 40 deg/s clamp while it lasts.
+      - Suggested fix: drop non-finite samples in `parse_telemetry` (keep the last good one),
+        and make `set_velocity` refuse non-finite input.
+- [ ] Clear stale telemetry when the identity probe remaps a drone. Found by the pre-flight
+      bench on 2026-11-25 (`sitl_flight`, "re-cross-wired Start"):
+      - A remap on the Start edge leaves each drone holding a sample from its OLD slot for
+        one fetch.
+      - Two drones then report the same aircraft, and the min-separation failsafe stops the
+        swarm at "0.00 m". Fail-safe, but Start after a mid-session RC re-plug never arms on
+        the first press.
+      - Suggested fix: clear `telemetry` on remap, and discard a fetch whose slot changed
+        while it was in flight.
 
 ## Ground tests
 
+- [x] Build a pre-flight bench test: one testbench Claude can run software through to check
+      that it works before a flight, with no aircraft in the air. Run it after any major
+      change to code that may affect flight (control loop, flocking, heading, failsafes,
+      command/telemetry path, app). Start by pulling the existing self-checks
+      (`python olfati_saber.py`, `swarm_plane.py`, `heading_demostitch.py`,
+      `udp_joystick_receiver.py --selftest`, `dji_pose_selftest.py`, `clip_recorder.py`, …)
+      and `swarm_flocking.py --dry-run` into one command with a pass/fail result. Then add
+      the rule to `CLAUDE.md`/`AGENTS.md` so agents run it.
+      - 2026-11-25: built. Run it with `.\dji-bench.ps1` or `python preflight_bench.py`; it is
+        documented in CLAUDE.md/AGENTS.md ("Pre-flight bench"), which also states the rule.
+        - **Default tier:** 28 checks in about 70 s, no hardware. They cover static and
+          cross-component checks, every self-check, new unit checks, and three simulated
+          flights of the real controller and GUI against a fake `ds_wrapper`.
+        - **`--dry-run` was not used:** it needs the server and still transmits. The simulated
+          flights replace it.
+        - **Opt-in tiers:** `-Hardware` (read-only) and `-Android` (compiles both apps).
+        - **Tested:**
+          - The default tier passed in full (66 s) before the two fault steps below were
+            added.
+          - 9 planted static faults and 4 planted flight faults were all caught.
+          - `-Android` passes.
+          - `-Hardware` has only been run without a server (it fails fast and clearly).
+        - **Red on purpose:** the simulated flight fails on the two Software items above
+          (NaN telemetry, stale telemetry after a remap) until they are fixed.
+- [ ] Run `.\dji-bench.ps1 -Hardware` with the fleet powered on the ground (elevated
+      terminal, DroneSwarmServer up, no controller running); it has never met real RCs.
 - [ ] Test the interface (`swarm_gui.py`)
 
 ## Stitching

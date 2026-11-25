@@ -166,3 +166,77 @@ class ResponseMonitor:
         if t - best[0] > 1.0:
             return None  # command stream had a gap; don't pair across it
         return best[1], best[2]
+
+
+def _simulate(rot_deg, gain, cmd=(1.0, 0.0), seconds=6.0, stop_cmds_at=None):
+    """Fly one synthetic drone that executes its commands rotated by rot_deg
+    (compass sense) and scaled by gain, DEFAULT_LAG_S late, with fresh GPS at
+    5 Hz and byte-identical repeats in between (as the real feed does).
+    Returns (monitor, now) after `seconds`."""
+    from olfati_saber import EARTH_M_PER_DEG
+    mon = ResponseMonitor()
+    lat0, lon0 = 46.5191, 6.5668
+    m_per_deg_lon = EARTH_M_PER_DEG * math.cos(math.radians(lat0))
+    c, s = math.cos(math.radians(rot_deg)), math.sin(math.radians(rot_deg))
+    n = e = 0.0
+    hist = []
+    lat, lon = lat0, lon0
+    dt, t, k = 0.05, 0.0, 0
+    while t < seconds:
+        if stop_cmds_at is None or t < stop_cmds_at:
+            mon.note_command(1, t, cmd[0], cmd[1])
+            hist.append((t, cmd[0], cmd[1]))
+        past = [h for h in hist if h[0] <= t - DEFAULT_LAG_S]
+        if past:
+            _, pn, pe = past[-1]
+            n += gain * (pn * c - pe * s) * dt
+            e += gain * (pn * s + pe * c) * dt
+        if k % 4 == 0:                       # fresh fix at 5 Hz
+            lat = lat0 + n / EARTH_M_PER_DEG
+            lon = lon0 + e / m_per_deg_lon
+        mon.note_fix(1, t, lat, lon)         # repeats in between are dropped
+        t += dt
+        k += 1
+    return mon, t
+
+
+def _selftest():
+    """Offline check (no hardware, any Python): the fit recovers a known
+    rotation and gain, stays silent while hovering or across a command gap,
+    and never raises on an unknown drone."""
+    for rot, gain in ((0.0, 1.0), (90.0, 1.0), (-135.0, 1.0), (180.0, 0.5),
+                      (30.0, 1.3)):
+        mon, now = _simulate(rot, gain)
+        fit = mon.fit(1, now)
+        assert fit is not None, (rot, gain)
+        got_rot, got_gain, n_seg = fit
+        err = ((got_rot - rot + 180.0) % 360.0) - 180.0
+        assert abs(err) < 3.0, (rot, got_rot)
+        assert abs(got_gain - gain) < 0.05, (gain, got_gain)
+        assert n_seg >= DEFAULT_MIN_SEGMENTS, n_seg
+
+    # The command direction must not matter: east commands, rotated +90,
+    # fly south.
+    mon, now = _simulate(90.0, 1.0, cmd=(0.0, 1.0))
+    assert abs(mon.fit(1, now)[0] - 90.0) < 3.0
+
+    # Hovering: no commanded motion, so no estimate (not a bogus 0 deg).
+    mon, now = _simulate(0.0, 1.0, cmd=(0.0, 0.0))
+    assert mon.fit(1, now) is None
+
+    # Commands stop while GPS keeps arriving: nothing is paired across the
+    # gap, so the estimate goes stale instead of fitting noise.
+    mon, now = _simulate(0.0, 1.0, seconds=9.0, stop_cmds_at=2.0)
+    assert mon.fit(1, now) is None
+
+    # Unknown drone, or one with commands but no fixes: None, no exception.
+    assert ResponseMonitor().fit(42, 10.0) is None
+    mon = ResponseMonitor()
+    mon.note_command(3, 0.0, 1.0, 0.0)
+    assert mon.fit(3, 1.0) is None
+
+    print("response_monitor self-check OK")
+
+
+if __name__ == "__main__":
+    _selftest()

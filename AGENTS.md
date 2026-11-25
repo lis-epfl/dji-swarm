@@ -5,6 +5,16 @@ This file provides guidance to AI coding agents when working with code in this r
 **Task list:** open work lives in [`TODO.md`](TODO.md). Read it before starting a task, and
 tick or update the matching item in the same change that completes or advances it.
 
+**Pre-flight bench:** after any change that can affect flight, run `python preflight_bench.py`
+from `AOS server/` (about 70 s; no hardware, admin or network) and do not call the change
+done until it prints `BENCH PASSED`; quote its summary line. "Can affect flight" means the
+control loop, flocking, obstacles/geofence, heading modes, the vertical plane, the failsafes,
+shapes, the command or telemetry path, the GUI's command path, the launchers or
+`flocking.config.psd1`, or the Android app's command parsing. Run `--hardware` only when the
+operator says the drones are on the ground. A new self-check, CLI flag, GUI action or command
+string goes into the bench in the same change. See
+[Pre-flight bench](#pre-flight-bench-preflight_benchpy).
+
 ## What this repo is
 
 A DJI drone-swarm control system. A PC operator drives one or more DJI Mini 3 Pro
@@ -538,6 +548,9 @@ no video.
     `utils/imageSharingUtil.py` complete the video/image shared-memory pipeline.
   - Standalone manual tests (no test framework): `receive_test.py` (read-only, safe),
     `test_telem.py`, `gimbal_test.py`, `altitude_test.py`, `altitude_iterator.py`.
+  - `preflight_bench.py` + `bench/` — the **pre-flight bench**: one command, PASS/FAIL,
+    including simulated flights of the real controller against a fake `ds_wrapper`. See
+    [Pre-flight bench](#pre-flight-bench-preflight_benchpy).
 - **`*.ps1` launchers (`dji-joystick.ps1`, `dji-flocking.ps1`, `dji-gui.ps1`)** — these are
   how the operator *actually* starts everything (Windows Terminal panes). They wrap the
   `python ...` invocations and expose params that map onto the scripts' CLI flags, so they
@@ -1166,9 +1179,10 @@ In `getImageAndTelemetryData(droneN)`'s returned array: image YUV is `[0:3110400
 
 | Launcher | Starts | Params → script flags |
 | --- | --- | --- |
-| `.\dji-joystick.ps1` | `joystick_controller.py` + `readController.py` | `-Slow`→`--slow` |
-| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-Config`→alternate config path |
-| `.\dji-gui.ps1` | `swarm_gui.py` only | `-HttpPort`→`--http-port`, `-Lan`→`--http-host 0.0.0.0`, `-Offline`→`--offline` (no outbound geodata requests at all: swisstopo LiDAR/terrain, cadastral survey, OSM; the obstacle map and Pick building use only `geodata_cache\`; map tiles are fetched by the browser and are unaffected), `-NoBuildingLookup` (older alias of `-Offline`), `-GeodataCache`→`--geodata-cache`. Run this alone at the office to **prepare a site** (draw the geofence or pan over it) so the field can run `-Offline` |
+| `.\dji-joystick.ps1` | `joystick_controller.py` + `readController.py` | `-Slow`→`--slow`, `-PrintArgs` (see below) |
+| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-PrintArgs` (print the pane command lines, after the config merge and validation, as one `PRINTARGS_JSON:` line and open nothing; the bench reads it), `-Config`→alternate config path |
+| `.\dji-gui.ps1` | `swarm_gui.py` only | `-HttpPort`→`--http-port`, `-Lan`→`--http-host 0.0.0.0`, `-Offline`→`--offline` (no outbound geodata requests at all: swisstopo LiDAR/terrain, cadastral survey, OSM; the obstacle map and Pick building use only `geodata_cache\`; map tiles are fetched by the browser and are unaffected), `-NoBuildingLookup` (older alias of `-Offline`), `-GeodataCache`→`--geodata-cache`. Run this alone at the office to **prepare a site** (draw the geofence or pan over it) so the field can run `-Offline`. `-PrintArgs` as above |
+| `.\dji-bench.ps1` | `preflight_bench.py` in **this** terminal (no panes) | `-Hardware`→`--hardware`, `-Android`→`--android`, `-Only`/`-Skip`→`--only`/`--skip`, `-Drones`→`--drones`, `-Keep`→`--keep`, `-List`→`--list`. See [Pre-flight bench](#pre-flight-bench-preflight_benchpy) |
 
 `dji-flocking.ps1`'s launch settings live in **`AOS server/flocking.config.psd1`** (a
 code-free PowerShell data file read with `Import-PowerShellDataFile`). Precedence is
@@ -1205,10 +1219,70 @@ debugging). Run from `AOS server/` **as Administrator**, with `DroneSwarmServer.
 cd "AOS server"
 python receive_test.py                 # safe read-only health check of the telemetry/video path
 python joystick_controller.py          # UDP joystick (default); --cli for keyboard; --drone N
-python swarm_flocking.py --drones 3    # multi-drone; --dry-run to print VS without transmitting
+python swarm_flocking.py --drones 3    # multi-drone
 ```
-There is no unit-test suite. The `*_test.py` scripts are manual hardware checks — start with
-`receive_test.py` (does not command motion) before running anything that flies the drone.
+**`--dry-run` is not "nothing transmitted".** It prints the flocking commands instead of applying
+them, but each drone's 20 Hz `VS:` stream still goes out (zeros, throttle **0.00**), GUI Start still
+sends `ENABLE_VS`, and it needs `DroneSwarmServer` running (without it the first wrapper call spins
+forever and Ctrl-C cannot stop it). Never use it as a desk test with powered aircraft connected; the
+[pre-flight bench](#pre-flight-bench-preflight_benchpy) is the desk test.
+
+The `*_test.py` scripts are manual hardware checks — start with `receive_test.py` (does not
+command motion) before running anything that flies the drone.
+
+### Pre-flight bench (`preflight_bench.py`)
+`.\dji-bench.ps1` (operator) or `python preflight_bench.py` (agents), from `AOS server/`: every
+check runs in its own process with a timeout (a hang is a FAIL), in parallel, and the run ends
+with one PASS / WARN / SKIP / FAIL table and `BENCH PASSED` or `BENCH FAILED` (exit 0 / 1).
+
+| Tier | Flag | Covers |
+| --- | --- | --- |
+| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; three simulated flights |
+| hardware | `--hardware` | **read-only**, drones on the ground, elevated, no controller running: the wrapper answers, per-slot telemetry is fresh/finite/has GPS, VS is off, video arrives; RC discovery, each broker, `LINK:` diagnostics, the link scan, the identity probe. It can only send `LINKDIAG` and `IDCHECK:` (a guard raises on anything else) |
+| android | `--android` | compiles both apps with Gradle (slow; Android Studio's JBR as `JAVA_HOME`) |
+
+Files, all in `AOS server/`: `preflight_bench.py` (runner and check **registry** — add new
+checks there), `bench/common.py` (a check prints one `RESULT:` line and exits 0 PASS, 1 FAIL,
+77 SKIP or 78 WARN), `bench/static_checks.py`, `bench/unit_checks.py`,
+`bench/sitl_scenarios.py`, `bench/sitl_run.py`, `bench/fake_ds_wrapper.py`,
+`bench/hardware_checks.py`, `bench/android_build.py`.
+
+**The simulated flights (SITL)** run the real scripts unmodified through `bench/sitl_run.py`,
+which puts `bench/fake_ds_wrapper.py` into `sys.modules["ds_wrapper"]`, arms a **network
+tripwire** (a non-loopback connect / sendto / DNS lookup raises `[bench] TRIPWIRE`), disables the
+'q' key, and stops the script with Ctrl-C so its own `finally` (final `DISABLE_VS`, log close)
+runs. The fake fleet is kinematic in the app's VS frame, refreshes telemetry at ~5 Hz, blocks
+~20 ms per fetch and ~200 ms per server-path send like the real server, and its **oracle**
+parses every command the way the app does and records per-phase command/fetch rates, the
+largest commanded speed / yaw rate / altitude, every one-shot, the true minimum 3D separation
+and obstacle intrusion.
+- `sitl_flight`: the operator's config on N drones, on the **direct-MQTT path** against fake RC
+  brokers on 127.0.0.21+, with server slots cross-wired so the startup identity probe must remap.
+  Driven through the real GUI's HTTP routes and a fake joystick on UDP: arm gates (no joystick,
+  stale sha, wrong sha, drone inside an obstacle), flying at an obstacle, climb/yaw,
+  convexhull, demostitch, the vertical plane on and off, gimbal, a clip, the image-stream feed,
+  a geofence breach, a GPS dropout, joystick loss, restart, min-separation, slots re-cross-wired
+  mid-session, garbled (NaN) telemetry, shutdown; then the flight logs.
+- `sitl_rotation`: the GUI Rotation check on the server path, with drone 2 flying its commands
+  rotated 90° and drone 3 N/E-swapped: verdicts must be OK / ROTATED / SWAPPED.
+- `sitl_joystick`: `joystick_controller.py`: VS toggle, stick response, the s2 LAND edge.
+
+Gotchas:
+- **Port 1883 on this PC belongs to a Mosquitto service** (another account), and Windows refuses
+  it to everyone else, so the fake brokers listen on a free port and `sitl_run.py --mqtt-port`
+  redirects the controller's connects to `127.x.x.x:1883`. `mqtt_command_sender.py` is untouched.
+- Never import `swarm_flocking`/`joystick_controller` into a bench process without the stub (the
+  real `.pyd` would load); read their constants with `bench.common.source_constant`.
+- The server path and `joystick_controller.py` send at ~4.5 Hz by design, so those scenarios'
+  rate floor is 3 Hz; the MQTT path's is 15 Hz.
+- The image-stream path is only exercised when `DroneFeedSharedMemory` does not already exist
+  (Unity or another controller holds it); otherwise that check is a WARN.
+
+Logs: `bench_logs/<time>/` (one log per check plus `summary.json`; the newest 10 runs are kept,
+and the scratch data of passing checks is deleted unless `--keep`). A full default-tier pass
+writes `bench_logs/last_pass.json` with a hash of the flight sources and config;
+`dji-flocking.ps1` prints a reminder (it never blocks) when it launches code the bench has not
+passed on (`preflight_bench.py --stamp-status`).
 
 ### Browser GUI (`swarm_gui.py`)
 Runs in its **own** terminal (no admin, any Python ≥3.7) — it never touches `ds_wrapper`,

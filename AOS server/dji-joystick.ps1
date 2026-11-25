@@ -11,7 +11,10 @@
 #   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 param(
-    [double]$Slow = 1.0
+    [double]$Slow = 1.0,
+    # Print the pane command lines as one PRINTARGS_JSON: line and open
+    # nothing (the pre-flight bench checks them against the script's flags).
+    [switch]$PrintArgs
 )
 
 if ($Slow -le 0) { throw "-Slow must be > 0 (e.g. -Slow 0.3 for 30% speed)" }
@@ -28,10 +31,16 @@ if ($Slow -ne 1.0) {
 $CondaHook = "C:\Users\jarvis\AppData\Local\miniconda3\shell\condabin\conda-hook.ps1"
 $EnvName   = "stitching"
 
+$JoyCmd = "python joystick_controller.py$SlowArg"
+if ($PrintArgs) {
+    Write-Output ("PRINTARGS_JSON:" + (@{ joystick = $JoyCmd; controller = "python readController.py" } | ConvertTo-Json -Compress))
+    return
+}
+
 wt.exe --size 240,60 `
   new-tab --title "joystick" `
     -d "C:\Users\jarvis\Documents\DJI_Swarm\AOS server" `
-    PowerShell -NoExit -Command "python joystick_controller.py$SlowArg" `
+    PowerShell -NoExit -Command "$JoyCmd" `
   `; split-pane -V --size 0.25 --title "controller" `
     -d "C:\Users\jarvis\Documents\vr_swarm_simulation\Assets\Scripts\Control" `
     PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; python readController.py"

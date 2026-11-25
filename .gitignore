@@ -66,6 +66,10 @@ flight_logs/
 # GUI-triggered clip recordings from clip_recorder.py (per-drone MP4 + frame
 # index + a windowed copy of the flight-data CSVs)
 recordings/
+# Pre-flight bench runs (preflight_bench.py): per-check logs, the simulated
+# flights' scratch data, and last_pass.json (which code the bench passed on,
+# per PC — the launcher's reminder reads it)
+bench_logs/
 # GUI-drawn virtual obstacles / geofence / inspection facades persisted by
 # swarm_gui.py (field-session data, recreated by drawing on the map), plus the
 # writer's backup, single-instance lock, quarantined corrupt copies and temps

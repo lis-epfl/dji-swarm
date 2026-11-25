@@ -231,3 +231,95 @@ class ConvexHullHeading:
         if st["timer"] >= self.boundary_hysteresis_s:
             st["boundary"] = on_hull
             st["timer"] = 0.0
+
+
+def _selftest():
+    """Offline check (no hardware, any Python): hull membership, outward and
+    inward bisectors, the boundary debounce, the target low-pass, dropout
+    reset, and the degenerate swarms (coincident, collinear, single, empty)
+    that must never raise or emit a non-finite heading."""
+    def settle(ctrl, positions, ticks=100, dt=0.05):
+        out = None
+        for _ in range(ticks):
+            out = ctrl.update(positions, dt)
+        return out
+
+    def near(a, b, tol=0.5):
+        return abs(_wrap180(a - b)) < tol
+
+    assert _wrap180(190.0) == -170.0 and _wrap180(-190.0) == 170.0
+    assert _wrap180(180.0) == -180.0 and _wrap180(0.0) == 0.0
+
+    # A 20 m square (north, east) with one drone in the middle.
+    sq = {1: (10.0, 10.0), 2: (10.0, -10.0), 3: (-10.0, -10.0),
+          4: (-10.0, 10.0), 5: (0.0, 0.0)}
+    hull = convex_hull_indices([sq[i] for i in sorted(sq)])
+    assert sorted(hull) == [0, 1, 2, 3], hull
+
+    # Corners face outward along the diagonal; the interior drone is None.
+    ctrl = ConvexHullHeading()
+    out = settle(ctrl, sq)
+    outward = {1: 45.0, 2: -45.0, 3: -135.0, 4: 135.0}
+    assert out[5] is None, out[5]
+    assert ctrl.boundary_ids() == [1, 2, 3, 4], ctrl.boundary_ids()
+    for did, want in outward.items():
+        assert near(out[did], want), (did, out[did], want)
+
+    # point_inwards turns every boundary drone 180 degrees.
+    ctrl.set_point_inwards(True)
+    out = settle(ctrl, sq)
+    for did, want in outward.items():
+        assert near(out[did], want + 180.0), (did, out[did])
+    ctrl.set_point_inwards(False)
+
+    # Debounce: drone 5 steps outside the square. It gets a target at once,
+    # but its boundary FLAG flips only after the 0.5 s hysteresis.
+    moved = dict(sq)
+    moved[5] = (20.0, 0.0)
+    ctrl.update(moved, 0.3)
+    assert 5 not in ctrl.boundary_ids(), "boundary flag flipped too early"
+    ctrl.update(moved, 0.3)
+    assert 5 in ctrl.boundary_ids(), "boundary flag never flipped"
+
+    # Low-pass: one 50 ms tick moves the target only part of the way.
+    ctrl = ConvexHullHeading()
+    settle(ctrl, sq)
+    # (n, e) -> (-e, n) turns the square 90 deg clockwise (compass sense).
+    turned = {did: (-e, n) for did, (n, e) in sq.items()}
+    first = ctrl.update(turned, 0.05)[1]
+    assert not near(first, outward[1] + 90.0, 5.0), first
+    out = settle(ctrl, turned)
+    assert near(out[1], outward[1] + 90.0), out[1]
+
+    # A drone missing from the snapshot loses its state (Unity Reset()).
+    ctrl = ConvexHullHeading()
+    settle(ctrl, sq)
+    settle(ctrl, {d: p for d, p in sq.items() if d != 1})
+    assert 1 not in ctrl.boundary_ids()
+
+    # Degenerate swarms: no exception, every target None or finite.
+    cases = {
+        "coincident": {1: (0.0, 0.0), 2: (0.0, 0.0), 3: (0.0, 0.0)},
+        "collinear": {1: (0.0, 0.0), 2: (0.0, 10.0), 3: (0.0, 20.0)},
+        "pair": {1: (0.0, 0.0), 2: (0.0, 10.0)},
+        "single": {1: (5.0, 5.0)},
+        "empty": {},
+    }
+    for name, pos in cases.items():
+        out = settle(ConvexHullHeading(), pos, ticks=20)
+        assert set(out) == set(pos), (name, out)
+        for did, tgt in out.items():
+            assert tgt is None or math.isfinite(tgt), (name, did, tgt)
+
+    # Collinear: the two ends face away from each other, the middle holds.
+    out = settle(ConvexHullHeading(), cases["collinear"])
+    assert near(out[1], -90.0) and near(out[3], 90.0), out
+    assert out[2] is None, out[2]
+    # A lone drone has no hull edges, so no facing.
+    assert settle(ConvexHullHeading(), cases["single"])[1] is None
+
+    print("heading_convexhull self-check OK")
+
+
+if __name__ == "__main__":
+    _selftest()

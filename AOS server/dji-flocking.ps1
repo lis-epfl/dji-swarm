@@ -112,6 +112,11 @@ param(
     [switch]$NoLinkScan,
     [string]$AirlinkMode,
     [switch]$Offline,
+    # Print the exact pane command lines (after the config merge and the
+    # validation below) as one PRINTARGS_JSON: line, and open nothing. Used by
+    # the pre-flight bench (preflight_bench.py) to check this config against
+    # the scripts and to fly its simulated flight on it.
+    [switch]$PrintArgs,
     [string]$Config = "$PSScriptRoot\flocking.config.psd1"
 )
 
@@ -383,24 +388,55 @@ $EnvName   = "stitching"
 $AosDir    = "C:\Users\jarvis\Documents\DJI_Swarm\AOS server"
 $CtrlDir   = "C:\Users\jarvis\Documents\vr_swarm_simulation\Assets\Scripts\Control"
 
+# The pane command lines, built once so -PrintArgs prints exactly what runs.
+$FlockCmd = "python swarm_flocking.py --drones $Drones$FlockArgs"
+if ($NoGui) { $FlockCmd += " --no-gui" }
+$GuiCmd   = "python swarm_gui.py --http-port $HttpPort --open$GuiArgs"
+$CtrlCmd  = "python readController.py"
+
+if ($PrintArgs) {
+    $out = [ordered]@{
+        flocking = $FlockCmd
+        gui = $(if ($NoGui) { $null } else { $GuiCmd })
+        controller = $CtrlCmd
+        drones = $Drones
+        aos_dir = $AosDir
+        controller_dir = $CtrlDir
+        conda_hook = $CondaHook
+        conda_env = $EnvName
+    }
+    Write-Output ("PRINTARGS_JSON:" + ($out | ConvertTo-Json -Compress))
+    return
+}
+
+# Pre-flight bench reminder. It never blocks a launch: it only says when the
+# bench (preflight_bench.py) has not passed on the code being launched.
+try {
+    $BenchStatus = & python "$PSScriptRoot\preflight_bench.py" --stamp-status 2>$null
+    if ($BenchStatus) {
+        $BenchColor = if ($LASTEXITCODE -eq 0) { 'DarkGray' } else { 'Yellow' }
+        Write-Host "[dji-flocking] $BenchStatus" -ForegroundColor $BenchColor
+    }
+} catch {}
+
 if ($NoGui) {
     wt.exe --size 240,60 `
       new-tab --title "flocking" `
         -d "$AosDir" `
-        PowerShell -NoExit -Command "python swarm_flocking.py --drones $Drones$FlockArgs --no-gui" `
+        PowerShell -NoExit -Command "$FlockCmd" `
       `; split-pane -V --size 0.25 --title "controller" `
         -d "$CtrlDir" `
-        PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; python readController.py"
+        PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; $CtrlCmd"
 }
 else {
     wt.exe --size 240,60 `
       new-tab --title "flocking" `
         -d "$AosDir" `
-        PowerShell -NoExit -Command "python swarm_flocking.py --drones $Drones$FlockArgs" `
+        PowerShell -NoExit -Command "$FlockCmd" `
       `; split-pane -V --size 0.25 --title "controller" `
         -d "$CtrlDir" `
-        PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; python readController.py" `
+        PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; $CtrlCmd" `
       `; split-pane -H --size 0.45 --title "swarm-gui" `
         -d "$AosDir" `
-        PowerShell -NoExit -Command "python swarm_gui.py --http-port $HttpPort --open$GuiArgs"
+        PowerShell -NoExit -Command "$GuiCmd"
 }
