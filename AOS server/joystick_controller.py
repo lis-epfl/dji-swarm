@@ -355,6 +355,13 @@ class DroneController:
 
         # Latest telemetry
         self.telemetry = {}
+        # time.monotonic() of the last sample that DIFFERED from the one
+        # before it (None until the first). Fetches run at 20 Hz but most
+        # return a byte-identical repeat; a real airborne aircraft never
+        # repeats for long (p99.9 0.53 s over every flight log), so a long
+        # unchanged stretch means the feed is stuck, not that the drone is
+        # still. swarm_flocking drops a drone whose telemetry is this stale.
+        self.telemetry_changed_at = None
 
         # Optional FlightLogger (set by the launch script); None = no logging.
         self.logger = None
@@ -530,6 +537,8 @@ class DroneController:
             with self._slot_lock:
                 if gen != self._slot_gen:
                     return None
+                if t != self.telemetry:
+                    self.telemetry_changed_at = time.monotonic()
                 self.telemetry = t
             if self.logger:
                 self.logger.log_telemetry(self.drone_id, t)

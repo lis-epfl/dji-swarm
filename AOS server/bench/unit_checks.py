@@ -7,8 +7,10 @@ swarm_flocking.py and joystick_controller.py import ds_wrapper at module
 level, so they are imported here through the inert bench stub (no fleet, no
 threads: any wrapper call would raise). Covered:
 
-- joystick_controller: telemetry parsing on malformed and non-finite input
-  (the last good sample is kept), the identity remap dropping the old slot's
+- joystick_controller: telemetry parsing (every one of the 17 fields read
+  from its own index, both parsers), malformed and non-finite input (the
+  last good sample is kept), the telemetry change clock the frozen-feed
+  failsafe reads, the identity remap dropping the old slot's
   sample and any fetch in flight across it, the yaw heading-hold clamp and
   deadband, the target-heading anti-windup across the +-180 wrap, and
   DroneController.set_velocity/set_gimbal's clamps and non-finite refusal;
@@ -19,6 +21,8 @@ threads: any wrapper call would raise). Covered:
   check's verdict maths;
 - degenerate swarms through every control law (coincident, single, collinear,
   ten drones, on an edge/vertex, inside a shape): finite output, no raise;
+- ObstacleAvoidance.GetObstacleForce: the geofence's inward push on all four
+  edges and a footprint polygon's push, through the call the loop makes;
 - mqtt_command_sender.parse_scan, swarm_telemetry_feed.fit_datagram and the
   scene-plane trailer round trip with its page-rounding bound.
 """
@@ -30,6 +34,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AOS = os.path.dirname(HERE)
@@ -75,13 +80,30 @@ def telem_bytes(fields):
     return bytes(jc.TELEMETRY_OFFSET) + ":".join(fields).encode("utf-8")
 
 
-GOOD = ["46.5191", "6.5668", "10.0", "45.0", "-10.0", "0.0", "45.0", "14",
-        "0.0", "0.0", "45.0", "0.5", "-0.5", "0.0", "0", "0.0", "1"]
+# Every field distinct, so a parser reading the wrong index cannot pass by
+# coincidence (heading, gimbal_yaw and drone_yaw all read 45.0 once, and
+# heading parsed from the gimbal_yaw slot went unnoticed).
+GOOD = ["46.5191", "6.5668", "10.0", "45.0", "-10.0", "1.5", "61.0", "14",
+        "2.5", "-3.5", "44.0", "0.5", "-0.5", "0.25", "0", "7.0", "1"]
+GOOD_PARSED = {
+    "lat": 46.5191, "lon": 6.5668, "alt": 10.0, "heading": 45.0,
+    "gimbal_pitch": -10.0, "gimbal_roll": 1.5, "gimbal_yaw": 61.0,
+    "sat_count": 14, "drone_pitch": 2.5, "drone_roll": -3.5,
+    "drone_yaw": 44.0, "vx": 0.5, "vy": -0.5, "vz": 0.25,
+    "waypoint_done": 0, "value_check": 7.0, "vs_enabled": True}
 
 
 # ------------------------------------------------------- joystick_controller
 
 def check_parse_telemetry(rep):
+    for name, parse in (("parse_telemetry", jc.parse_telemetry),
+                        ("parse_telemetry_unchecked",
+                         jc.parse_telemetry_unchecked)):
+        got = parse(telem_bytes(GOOD)) or {}
+        for key, want in sorted(GOOD_PARSED.items()):
+            rep.check(got.get(key) == want, "%s: %s = %r, the string carries "
+                      "%r in that field (wrong index?)"
+                      % (name, key, got.get(key), want))
     t = jc.parse_telemetry(telem_bytes(GOOD))
     rep.check(t and t["lat"] == 46.5191 and t["sat_count"] == 14
               and t["vs_enabled"] is True, "valid telemetry misparsed: %s" % t)
@@ -132,6 +154,31 @@ def check_telemetry_keeps_last_good(rep):
     feed[0] = telem_bytes(f)
     rep.check(d.update_telemetry() is None and d.telemetry is good,
               "a NaN sample replaced the last good telemetry")
+
+
+def check_telemetry_freshness(rep):
+    """telemetry_changed_at moves only when the sample changes: the swarm's
+    frozen-feed failsafe reads it."""
+    d = jc.DroneController(5)
+    feed = [telem_bytes(GOOD)]
+    d.get_image_and_telemetry = lambda: feed[0]
+    rep.check(d.telemetry_changed_at is None, "a fresh controller claims a "
+              "telemetry change time")
+    d.update_telemetry()
+    t0 = d.telemetry_changed_at
+    rep.check(t0 is not None, "the first sample set no change time")
+    time.sleep(0.02)
+    d.update_telemetry()
+    rep.check(d.telemetry_changed_at == t0, "a byte-identical repeat counted "
+              "as fresh telemetry (a frozen feed would never be detected)")
+    f = list(GOOD)
+    f[8] = "2.6"
+    feed[0] = telem_bytes(f)
+    time.sleep(0.02)
+    d.update_telemetry()
+    rep.check(d.telemetry_changed_at is not None and
+              d.telemetry_changed_at > t0, "a changed sample did not move "
+              "the telemetry change time")
 
 
 def check_remap_clears_telemetry(rep):
@@ -467,6 +514,28 @@ def check_degenerate(rep):
 
 # --------------------------------------------------------------- wire bits
 
+def check_fence_force(rep):
+    """The geofence's soft inward push, through the entry point the control
+    loop calls (GetObstacleForce), not fence_force on its own."""
+    av = osb.ObstacleAvoidance()
+    fence = [(-60.0, -60.0), (-60.0, 60.0), (60.0, 60.0), (60.0, -60.0)]
+    for pos, axis, sign in (((0.0, 57.5), 1, -1.0), ((57.5, 0.0), 0, -1.0),
+                            ((0.0, -57.5), 1, 1.0), ((-57.5, 0.0), 0, 1.0)):
+        f = av.GetObstacleForce(pos, (0.0, 0.0), [], fence, [])
+        rep.check(f[axis] * sign > 0.2, "a drone 2.5 m inside the geofence "
+                  "at %s gets %s from GetObstacleForce, no inward push"
+                  % (pos, tuple(round(v, 3) for v in f)))
+    f = av.GetObstacleForce((0.0, 0.0), (0.0, 0.0), [], fence, [])
+    rep.check(abs(f[0]) + abs(f[1]) < 1e-9, "the geofence pushes a drone at "
+              "its centre: %s" % (f,))
+    # A footprint polygon must repel through the same call (it is how every
+    # building on the automatic map reaches the control law).
+    ring = [(-5.0, 10.0), (5.0, 10.0), (5.0, 20.0), (-5.0, 20.0)]
+    f = av.GetObstacleForce((0.0, 7.5), (0.0, 0.0), [], None, [ring])
+    rep.check(f[1] < -0.2, "a drone 2.5 m west of a footprint polygon gets "
+              "%s, no push west" % (f,))
+
+
 def check_parse_scan(rep):
     scan = ("LINKSCAN:band=BAND_DUAL:mode=AUTO:bw=BANDWIDTH_40MHZ:freq=2441:"
             "sq=80:down=75:up=70:if=2400-2420@-90,2420-2440@-88")
@@ -502,10 +571,11 @@ def check_trailer(rep):
 
 
 CHECKS = [check_parse_telemetry, check_telemetry_keeps_last_good,
-          check_remap_clears_telemetry, check_heading_hold, check_target_heading,
+          check_telemetry_freshness, check_remap_clears_telemetry, check_heading_hold, check_target_heading,
           check_set_velocity, check_spacing_and_heading, check_feed,
           check_inside_gate, check_shapes_reload, check_rotation_verdicts,
-          check_degenerate, check_parse_scan, check_trailer]
+          check_degenerate, check_fence_force, check_parse_scan,
+          check_trailer]
 
 
 def main():

@@ -189,6 +189,15 @@ DEFAULT_GIMBAL_PITCH = -10.0
 # Drones with fewer satellites than this are excluded from the swarm snapshot.
 MIN_SAT_COUNT = 6
 
+# A drone whose telemetry has not changed for this long is excluded from the
+# swarm snapshot and braked, like a drone with no fix: its position is unknown,
+# so flocking, the geofence and min-separation cannot use it. Measured over every
+# flight log (2026-07..08), an airborne aircraft's telemetry never repeated for
+# more than 0.53 s (p99.9) while the feed was healthy; the 30 runs longer than
+# 2 s (up to 13.2 s, 2026-07-09) were stalls of the video/telemetry feed. On the
+# ground identical samples last much longer, so this only applies while armed.
+STALE_TELEMETRY_S = 1.5
+
 # Floor for the shared altitude target seeded when swarming starts. The seed is
 # the average altitude of the drones we actually have telemetry from; if that
 # average is below this (e.g. drones still on the ground) we climb to this instead.
@@ -1166,6 +1175,7 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
     last_t = time.time()
     last_print = 0.0
     no_fix_warned = set()
+    stale_warned = set()                # drones dropped for a frozen feed
 
     def refuse_start(reason, event):
         """Every arm-edge refusal goes through here: console, flight log, and
@@ -1336,6 +1346,16 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
             if meta is not None:
                 meta["start_refused"] = None
             js_watch.arm(js)
+            # Seed every drone's command BEFORE enabling VS: each send thread
+            # repeats the drone's current command at 20 Hz, and on the first
+            # Start of a session that is the constructor's throttle of 0.00 —
+            # in POSITION mode an order to descend to the ground. The first
+            # control tick replaces it, but enable_vs_all() blocks ~200 ms per
+            # drone on the server command path, so drones that VS-armed early
+            # flew "altitude 0" until it returned (found by the bench).
+            if not dry_run:
+                for drone in swarm.drones.values():
+                    drone.set_velocity(0.0, 0.0, 0.0, target_alt)
             swarm.enable_vs_all()
             vs_on = True
             print(f"[swarm] START: VS armed  heading={target_yaw:+.1f}°  "
@@ -1644,26 +1664,71 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
             v_n_des = lin_x * MAX_PITCH_MPS    # north (m/s)
             v_e_des = lin_y * MAX_ROLL_MPS     # east  (m/s)
 
-        # Snapshot the swarm state in local (N, E) meters
+        # Snapshot the swarm state in local (N, E) meters. A drone left out of
+        # it (no telemetry, no fix, or a frozen feed) is braked just below.
         fixes = []
+        dropped = []
+        mono = time.monotonic()
         for did, drone in swarm.drones.items():
             t = drone.telemetry
             if not t:
+                dropped.append(did)
                 continue
+            changed = getattr(drone, "telemetry_changed_at", None)
+            age = (mono - changed) if changed is not None else 0.0
+            if age > STALE_TELEMETRY_S:
+                if did not in stale_warned:
+                    print(f"[drone {did}] dropped from swarm: telemetry frozen "
+                          f"for {age:.1f} s — braking")
+                    stale_warned.add(did)
+                    if logger:
+                        logger.log_drone_command(
+                            did, "EVENT", cmd=f"TELEM_STALE:{age:.1f}s")
+                dropped.append(did)
+                continue
+            if did in stale_warned:
+                stale_warned.discard(did)
+                print(f"[drone {did}] telemetry flowing again, rejoining swarm")
+                if logger:
+                    logger.log_drone_command(did, "EVENT", cmd="TELEM_FRESH")
             if t.get('sat_count', 0) < MIN_SAT_COUNT:
                 if did not in no_fix_warned:
                     print(f"[drone {did}] dropped from swarm: sats={t.get('sat_count', 0)}")
                     no_fix_warned.add(did)
+                    if logger:
+                        logger.log_drone_command(did, "EVENT", cmd="GPS_LOST")
+                dropped.append(did)
                 continue
             if t['lat'] == 0 and t['lon'] == 0:
                 if did not in no_fix_warned:
                     print(f"[drone {did}] dropped from swarm: GPS sentinel (0,0)")
                     no_fix_warned.add(did)
+                    if logger:
+                        logger.log_drone_command(did, "EVENT", cmd="GPS_LOST")
+                dropped.append(did)
                 continue
             if did in no_fix_warned:
                 no_fix_warned.discard(did)
                 print(f"[drone {did}] GPS fix acquired, rejoining swarm")
+                if logger:
+                    logger.log_drone_command(did, "EVENT", cmd="GPS_FIX")
             fixes.append((did, t))
+
+        # Brake every drone the snapshot cannot place. Each DroneController's
+        # send thread repeats its LAST command at 20 Hz, so skipping a drone
+        # used to leave it flying its last velocity and yaw rate blind — with
+        # no geofence or min-separation check, since those need its position.
+        # Zero velocity at the altitude it was last given (per-drone, so a
+        # vertical-plane wall is not collapsed). Fenced-out drones already have
+        # VS disabled and get nothing.
+        if not dry_run:
+            for did in dropped:
+                if did in removed:
+                    continue
+                drone = swarm.drones[did]
+                hold = (drone.throttle if drone.throttle >= MIN_ALT_M
+                        else max(target_alt, MIN_ALT_M))
+                drone.set_velocity(0.0, 0.0, 0.0, hold)
 
         if not fixes:
             time.sleep(0.02)

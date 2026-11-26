@@ -19,7 +19,11 @@ What it does before handing over to the unmodified script (runpy, as
 - listens on 127.0.0.1:<stop-port> for "stop", which raises
   KeyboardInterrupt in the main thread: the script's own Ctrl-C path, so its
   ``finally`` (final DISABLE_VS, log close) runs exactly as in the field;
-- enforces a hard deadline (--max-s).
+- enforces a hard deadline (--max-s);
+- with --feed-map NAME, points image_stream_feed at a private shared-memory
+  section instead of DroneFeedSharedMemory, so the image-stream path is
+  exercised even while Unity holds the real one, and Unity never sees the
+  bench's frames.
 
 swarm_flocking is refused unless its command path stays on the bench:
 ``--drone-ips server`` or an explicit list of loopback (127.x) addresses.
@@ -176,6 +180,8 @@ def main():
     ap.add_argument("--max-s", type=float, default=300.0)
     ap.add_argument("--mqtt-port", type=int,
                     help="where the fake RC brokers listen (see above)")
+    ap.add_argument("--feed-map",
+                    help="private name for the image-stream section")
     opts = ap.parse_args(sys.argv[1:split])
     script_args = sys.argv[split + 1:]
 
@@ -206,6 +212,9 @@ def main():
         fleet = stub.configure(cfg)
         fleet.stop_cb = _thread.interrupt_main
 
+    if opts.feed_map:
+        import image_stream_feed
+        image_stream_feed.BLOCK_MAP_NAME = opts.feed_map
     if opts.stop_port:
         threading.Thread(target=_stop_listener, args=(opts.stop_port,),
                          daemon=True, name="BenchStop").start()

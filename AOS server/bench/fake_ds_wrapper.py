@@ -28,13 +28,19 @@ What it checks (the oracle):
   parses it; anything the app would reject, ignore or crash on is an error.
 - Per phase (the harness names phases with a ``mark``): per-drone command
   and telemetry-fetch rates, the largest commanded speed / yaw rate /
-  altitude, every one-shot command, the true minimum 3D separation, and
-  true intrusion into watched obstacles.
+  altitude, every one-shot command, the true minimum 3D separation, true
+  intrusion into watched obstacles (rectangles and polygons), and each
+  watched shape's closest approach (so a check can prove the drones were
+  actually pressed against it).
+- Telemetry is realistic where code could confuse fields: ``gimbal_yaw``
+  carries a per-drone slip from ``heading`` (as on the real fleet), and the
+  attitude jitters, so a hovering aircraft never looks like a frozen feed.
 
 Fault injection and queries go through a loopback UDP control port: JSON
 requests, JSON replies (``ping``, ``mark``, ``stats``, ``state``,
 ``teleport``, ``push``, ``rotate``, ``swap``, ``nofix``, ``freeze``,
-``garble``, ``slot_map``, ``watch``, ``link``, ``stop``, ``dump``).
+``garble``, ``slot_map``, ``watch``, ``link``, ``rc_outage``, ``stop``,
+``dump``).
 
 Without ``configure()`` the module is inert: unit checks import controller
 modules through it, and any wrapper call then raises.
@@ -43,6 +49,7 @@ modules through it, and any wrapper call then raises.
 import atexit
 import json
 import math
+import random
 import re
 import socket
 import struct
@@ -109,6 +116,10 @@ class _Phase(object):
         self.min_sep = [float("inf"), None, None]
         self.intrusions = {}                            # drone -> depth m
         self.fence_out = []
+        # Closest approach to each watched shape: name -> [boundary distance
+        # m (negative = inside), drone]. An obstacle check whose drones never
+        # got near the obstacle proves nothing; the scenario asserts on this.
+        self.closest = {}
 
     def as_dict(self, now):
         t1 = self.t1 if self.t1 is not None else now
@@ -130,6 +141,8 @@ class _Phase(object):
             "intrusions": {str(d): round(v, 3)
                            for d, v in self.intrusions.items()},
             "fence_out": sorted(self.fence_out),
+            "closest": {k: [round(v[0], 3), v[1]]
+                        for k, v in self.closest.items()},
         }
 
 
@@ -153,6 +166,14 @@ class _Drone(object):
         self.next_telem = 0.0
         self.link = [80, 75, 70]             # LINK:<sq>:<down>:<up>
         self.link_silent = False
+        # Real gimbal_yaw carries a per-aircraft offset from the heading that
+        # re-rolls at every fast yaw (CLAUDE.md, gimbal-yaw gotcha). Never 0
+        # here, so code that reads gimbal_yaw where it means heading flies
+        # visibly wrong instead of passing by coincidence.
+        self.gimbal_slip = _wrap180(17.0 + 23.0 * did)
+        # Attitude jitter: an airborne aircraft's telemetry never repeats for
+        # long, and the controller treats a long repeat as a frozen feed.
+        self.rng = random.Random(did)
 
 
 class Fleet(object):
@@ -181,6 +202,7 @@ class Fleet(object):
         self.phases = [_Phase("boot", time.time(), sorted(self.drones))]
         self.errors = []
         self.watch_rects = []      # [(n_min, n_max, e_min, e_max)]
+        self.watch_polys = []      # [(name, [(n, e), ...])]
         self.watch_fence = None    # [(n, e), ...]
         self.oracle_path = cfg.get("oracle")
         self.stop_cb = None
@@ -358,10 +380,13 @@ class Fleet(object):
         h = math.radians(d.hdg)
         pitch = -(tilt_n * math.cos(h) + tilt_e * math.sin(h))
         roll = -tilt_n * math.sin(h) + tilt_e * math.cos(h)
+        pitch += d.rng.uniform(-0.3, 0.3)
+        roll += d.rng.uniform(-0.3, 0.3)
         s = ("%.8f:%.8f:%.2f:%.2f:%.2f:%.2f:%.2f:%d:%.2f:%.2f:%.2f:"
              "%.2f:%.2f:%.2f:%d:%.2f:%d" % (
                  lat, lon, d.alt, _wrap180(d.hdg), d.gimbal_pitch, 0.0,
-                 _wrap180(d.hdg), sats, pitch, roll, _wrap180(d.hdg),
+                 _wrap180(d.hdg + d.gimbal_slip), sats, pitch, roll,
+                 _wrap180(d.hdg),
                  d.vn, d.ve, -d.vz, 0, 0.0, 1 if d.vs_on else 0))
         if d.garble is not None and now < d.garble[2]:
             parts = s.split(":")
@@ -431,12 +456,19 @@ class Fleet(object):
                 sep = math.sqrt(dn * dn + de * de + da * da)
                 if sep < ph.min_sep[0]:
                     ph.min_sep = [sep, a.did, b.did]
+        shapes = [("rect%d" % i, [(n0, e0), (n0, e1), (n1, e1), (n1, e0)])
+                  for i, (n0, n1, e0, e1) in enumerate(self.watch_rects)]
+        shapes += list(self.watch_polys)
         for d in ds:
-            for (n0, n1, e0, e1) in self.watch_rects:
-                if n0 < d.n < n1 and e0 < d.e < e1:
-                    depth = min(d.n - n0, n1 - d.n, d.e - e0, e1 - d.e)
-                    if depth > ph.intrusions.get(d.did, 0.0):
-                        ph.intrusions[d.did] = depth
+            for name, poly in shapes:
+                dist = _boundary_dist(d.n, d.e, poly)
+                inside = _inside(d.n, d.e, poly)
+                if inside and dist > ph.intrusions.get(d.did, 0.0):
+                    ph.intrusions[d.did] = dist
+                signed = -dist if inside else dist
+                best = ph.closest.get(name)
+                if best is None or signed < best[0]:
+                    ph.closest[name] = [signed, d.did]
             if self.watch_fence and not _inside(d.n, d.e, self.watch_fence):
                 if d.did not in ph.fence_out:
                     ph.fence_out.append(d.did)
@@ -498,6 +530,9 @@ class Fleet(object):
         if op == "watch":
             with self.lock:
                 self.watch_rects = [tuple(r) for r in req.get("rects") or []]
+                self.watch_polys = [
+                    (str(name), [tuple(p) for p in poly])
+                    for name, poly in (req.get("polys") or {}).items()]
                 fence = req.get("fence")
                 self.watch_fence = [tuple(p) for p in fence] if fence else None
             return {"ok": True}
@@ -531,6 +566,13 @@ class Fleet(object):
                 d.garble = (field, str(req.get("value", "NaN")),
                             now + float(req.get("s", 1.0)))
                 d.next_telem = now
+            elif op == "rc_outage":
+                # The RC drops off the network for s seconds (power cycle,
+                # cable pull): live sessions die, new connects are refused.
+                broker = self.brokers.get(did)
+                if broker is None:
+                    return {"ok": False, "error": "drone %d has no broker" % did}
+                broker.outage(float(req.get("s", 2.0)))
             elif op == "link":
                 if "silent" in req:
                     d.link_silent = bool(req["silent"])
@@ -540,6 +582,21 @@ class Fleet(object):
             else:
                 return {"ok": False, "error": "unknown op %r" % op}
         return {"ok": True}
+
+
+def _boundary_dist(n, e, poly):
+    """Distance (m) from (n, e) to the nearest edge of a closed polygon."""
+    best = float("inf")
+    for i in range(len(poly)):
+        an, ae = poly[i]
+        bn, be = poly[(i + 1) % len(poly)]
+        dn, de = bn - an, be - ae
+        L2 = dn * dn + de * de
+        t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((n - an) * dn +
+                                                  (e - ae) * de) / L2))
+        pn, pe = an + t * dn, ae + t * de
+        best = min(best, math.hypot(n - pn, e - pe))
+    return best
 
 
 def _inside(n, e, poly):
@@ -686,6 +743,7 @@ class _Broker(object):
         self.sessions = []
         self.lock = threading.Lock()
         self.port = port
+        self.outage_until = 0.0
         # Usually NOT 1883: a local broker service (Mosquitto on the bench
         # PC) holds 0.0.0.0:1883 under another account, and Windows refuses
         # that port to everyone else. bench/sitl_run.py --mqtt-port redirects
@@ -696,12 +754,30 @@ class _Broker(object):
         threading.Thread(target=self._accept, daemon=True,
                          name="BenchBroker%d" % did).start()
 
+    def outage(self, seconds):
+        with self.lock:
+            self.outage_until = time.time() + seconds
+            dead, self.sessions = self.sessions, []
+        for s in dead:
+            s.alive = False
+            try:
+                s.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.sock.close()
+            except OSError:
+                pass
+
     def _accept(self):
         while True:
             try:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
+            if time.time() < self.outage_until:
+                conn.close()                # the RC is "off": refuse
+                continue
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s = _Session(self, conn)
             with self.lock:

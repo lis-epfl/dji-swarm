@@ -82,13 +82,20 @@ def registry():
         Check("sitl_flight", "default", 300,
               [PY, os.path.join(BENCH, "sitl_scenarios.py"), "flight",
                "--run-dir", "{scratch}"], AOS,
-              "simulated flight of the operator's config: gates, obstacle, "
-              "heading modes, plane, clip, fence, GPS loss, joystick loss, "
-              "min-sep, shutdown"),
+              "simulated flight of the operator's config: gates, obstacles "
+              "(rect + footprint), heading modes, plane, clip pose, fence, "
+              "GPS loss, frozen feed, RC outage, joystick loss, min-sep, "
+              "GUI Stop, remap, shutdown"),
         Check("sitl_rotation", "default", 180,
               [PY, os.path.join(BENCH, "sitl_scenarios.py"), "rotation",
                "--run-dir", "{scratch}"], AOS,
-              "Rotation check on the server path: OK / ROTATED / SWAPPED"),
+              "Rotation check on the server path: refused when too close, "
+              "then OK / ROTATED / SWAPPED"),
+        Check("sitl_limits", "default", 150,
+              [PY, os.path.join(BENCH, "sitl_scenarios.py"), "limits",
+               "--run-dir", "{scratch}"], AOS,
+              "--slow and the --max-alt ceiling (bench-owned settings) on the "
+              "server command path"),
         Check("sitl_joystick", "default", 120,
               [PY, os.path.join(BENCH, "sitl_scenarios.py"), "joystick",
                "--run-dir", "{scratch}"], AOS,
@@ -146,14 +153,29 @@ def registry():
 
 # ------------------------------------------------------------ the stamp
 
+SIM_REPO = os.path.join(os.path.dirname(REPO), "vr_swarm_simulation")
+
+
 def _source_files():
+    """Everything the default tier reads: a change to any of it means the
+    bench has not passed on this code. That includes files outside AOS
+    server/ that a check parses (the app's Java, DroneSwarmServer's topic, the
+    sim repo's wire-layout sources), not only what flies."""
+    stitch = os.path.join(SIM_REPO, "Assets", "Scripts", "ImageStitching")
     pats = [os.path.join(AOS, "*.py"), os.path.join(AOS, "utils", "*.py"),
             os.path.join(AOS, "bench", "*.py"), os.path.join(AOS, "*.ps1"),
             os.path.join(AOS, "flocking.config.psd1"),
             os.path.join(AOS, "gui", "*"),
             os.path.join(REPO, "lis-swarm-app", "app", "src", "main", "java",
                          "**", "*.java"),
-            os.path.join(REPO, "rc-joystick", "pc", "rcjoy", "*.py")]
+            os.path.join(REPO, "rc-joystick", "pc", "rcjoy", "*.py"),
+            os.path.join(AOS, "DroneSwarmServer", "**", "Dialog1Dlg.cpp"),
+            os.path.join(stitch, "PyUniSharingFast.cs"),
+            os.path.join(stitch, "StitcherThreading.py"),
+            os.path.join(stitch, "tools", "check_wire_layout.py"),
+            os.path.join(stitch, "tools", "planar_feed_bench.py"),
+            os.path.join(SIM_REPO, "Assets", "Scripts", "dji",
+                         "ImageSharing.cs")]
     files = set()
     for p in pats:
         files.update(f for f in glob.glob(p, recursive=True)
@@ -190,7 +212,12 @@ def stamp_status():
               ".\\dji-bench.ps1 before flying")
         return 1
     if st.get("hash") == source_hash():
-        print("pre-flight bench passed on this code (%s)" % st.get("time", "?"))
+        warns = st.get("warns") or []
+        print("pre-flight bench passed on this code (%s)%s"
+              % (st.get("time", "?"), (" with WARN/SKIP on %s - read them "
+                                        "in bench_logs\%s"
+                                        % (", ".join(warns), st.get("run", "?")))
+                                       if warns else ""))
         return 0
     print("pre-flight bench has NOT passed on this code (last pass %s, %s) - "
           "run .\\dji-bench.ps1 before flying"

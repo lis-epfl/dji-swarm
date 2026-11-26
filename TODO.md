@@ -84,6 +84,37 @@ advances a task. Don't delete finished items; tick them.
           from every drone.
         - Bench: new unit checks; in `sitl_flight` the re-cross-wired Start now remaps,
           arms and keeps flying with no failsafe.
+- [x] Brake a drone that drops out of the swarm. Found 2026-11-25 while extending the bench
+      (adversarial review, see Ground tests):
+      - A drone with no GPS fix was skipped by the control loop ("holds last
+        set_velocity"), so its send thread kept repeating its last velocity and yaw rate,
+        with no geofence or min-separation check (both need its position).
+      - 2026-11-25: fixed in `swarm_flocking.py`, not yet flown. Every armed drone the
+        snapshot cannot place gets zero velocity and zero yaw rate at the altitude it was
+        last given; fenced-out drones are left alone (VS already off). EVENTs `GPS_LOST`,
+        `GPS_FIX`. Bench: `sitl_flight` holds the stick through the dropout and checks the
+        dropped drone's command.
+- [x] Detect a frozen telemetry feed. Found 2026-11-25 (same review):
+      - Nothing noticed telemetry that stopped changing: the controller flew on the last
+        position indefinitely. The flight logs hold 30 airborne repeats over 2 s, up to 13.2 s
+        (`flight_20260709_104858`), while healthy airborne telemetry never repeats for more
+        than 0.53 s (p99.9 over every log).
+      - 2026-11-25: fixed, not yet flown. `DroneController.telemetry_changed_at`; a drone
+        whose telemetry is unchanged for `STALE_TELEMETRY_S` (1.5 s) while armed is dropped
+        and braked like a lost fix, and rejoins when it changes (`TELEM_STALE:<s>`,
+        `TELEM_FRESH`). On the ground identical samples last much longer (up to 38 s), so a
+        Start with drones still on the ground drops them at first; they keep their seeded
+        altitude command and rejoin once airborne.
+      - Bench: unit check of the change clock; `sitl_flight` freezes a drone's feed with
+        the stick held. The fake fleet now jitters attitude like a real aircraft.
+- [x] Seed every drone's altitude before ENABLE_VS on Start. Found 2026-11-25 by the new
+      `sitl_limits` scenario (server command path):
+      - The first Start of a session enabled VS while each drone's command still carried the
+        constructor's throttle of 0.00, which in POSITION mode means "descend to the
+        ground", until the first control tick. `enable_vs_all()` blocks ~200 ms per drone on
+        the server path, so earlier drones flew "altitude 0" for up to N x 200 ms.
+      - 2026-11-25: fixed, not yet flown: `set_velocity(0, 0, 0, target_alt)` for every drone
+        before `enable_vs_all()` (the rotation probe already did this).
 
 ## Ground tests
 
@@ -112,6 +143,32 @@ advances a task. Don't delete finished items; tick them.
         - **Red on purpose:** the simulated flight fails on the two Software items above
           (NaN telemetry, stale telemetry after a remap) until they are fixed.
           - 2026-11-25: both fixed; the simulated flight passes.
+        - **Adversarial check, 2026-11-25.** 21 realistic faults were planted one at a time
+          and run through the full default tier: it caught only 4 (M03, M06, M19, M20).
+          - Why the rest got through: the flight never pressed the GUI Stop button, flew only
+            due north into a 60 m-wide wall with the stick barely reaching it, and never used
+            a polygon obstacle; the fake's `gimbal_yaw` equalled `heading` (and so did the
+            unit fixture's); the operator's config (`Slow` 1.0, `MaxAlt` 100, 6 drones)
+            hides `--slow`, the ceiling and the odd-N demostitch check; the Android app was
+            only checked for command keywords; the identity, rotation-probe and
+            obstacle-intrusion checks covered one geometry each.
+          - Fixed in the bench: building footprint + rectangle pushes with a proven closest
+            approach and intrusion checked in every phase; GUI Stop; identity-unresolvable
+            and footprint arm gates; the demostitch fan; point-inwards; a map edit while
+            swarming; the clip pose's bearing source; the geofence's soft push; fenced-out
+            neighbours; GPS loss and a frozen feed with the stick held; an RC outage;
+            joystick loss mid-manoeuvre; min-sep on a non-adjacent pair; two remaps;
+            rotation-check refusal; new `sitl_limits` (`--slow`, `--max-alt`); unit checks
+            for every telemetry field and the fence force; static pins for the app's `VS:`
+            field order, DJI binding and lockout, and the GUI buttons; the image stream on a
+            private section (no WARN while Unity runs); the pass stamp now covers the files
+            outside `AOS server/` the bench reads and names WARN/SKIP passes.
+          - It then found three real flight bugs, fixed (Software, above): dropped drones
+            were not braked, a frozen feed was never noticed, and the first Start enabled VS
+            with "altitude 0" queued.
+          - The faults became `bench/mutants.py` (27 mutants: the 21 plus 6 aimed at the new
+            protections). Re-run on the extended bench: **27 of 27 caught**, both baselines
+            clean. Full default tier: 29 checks in about 2 min.
 - [ ] Run `.\dji-bench.ps1 -Hardware` with the fleet powered on the ground (elevated
       terminal, DroneSwarmServer up, no controller running); it has never met real RCs.
 - [ ] Test the interface (`swarm_gui.py`)
@@ -125,6 +182,14 @@ advances a task. Don't delete finished items; tick them.
 
 - [ ] Test obstacle avoidance
 - [ ] Tune obstacle avoidance
+      - 2026-11-25, from the extended bench (6 drones, full stick into a wall): only the
+        front drones feel the obstacle and the stick velocity is the same for every drone,
+        so the rear drones keep closing on the stopped front ones and the formation
+        compresses until the min-separation failsafe stops the swarm. That failsafe trips
+        late (5 Hz telemetry: at 1.70-1.75 m for the operator's 2.0 m setting) and the brake
+        carries the pair to about 1.0 m. Consider damping the stick component when a drone's
+        neighbours ahead are being repelled, or raising `MinSeparation` toward the 3 m
+        default. The bench accepts this stop and notes it.
 - [ ] Find out how reliable swisstopo's mapping of trees and other tall objects is (position,
       outline, height, how up to date). Decides whether it can feed automated obstacle creation.
       - 2026-11-24 research notes (see `AOS server/OBSTACLE_DATA_SOURCES.md`, "Deferred"):

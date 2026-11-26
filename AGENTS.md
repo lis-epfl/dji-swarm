@@ -6,7 +6,7 @@ This file provides guidance to AI coding agents when working with code in this r
 tick or update the matching item in the same change that completes or advances it.
 
 **Pre-flight bench:** after any change that can affect flight, run `python preflight_bench.py`
-from `AOS server/` (about 70 s; no hardware, admin or network) and do not call the change
+from `AOS server/` (about 2 min; no hardware, admin or network) and do not call the change
 done until it prints `BENCH PASSED`; quote its summary line. "Can affect flight" means the
 control loop, flocking, obstacles/geofence, heading modes, the vertical plane, the failsafes,
 shapes, the command or telemetry path, the GUI's command path, the launchers or
@@ -943,6 +943,20 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   Budget control gains accordingly: at the current 40 °/s yaw-rate clamp a drone turns up
   to 8° between fresh heading samples. Don't raise `MAX_YAW_RATE_DEG_S`/`KP_YAW` without
   checking this rate first.
+- **A drone the swarm snapshot cannot place is braked, and a frozen feed counts.** While
+  swarming, a drone with no telemetry, no GPS fix, or telemetry unchanged for
+  `STALE_TELEMETRY_S` (1.5 s; `DroneController.telemetry_changed_at`) is left out of
+  flocking, the geofence and min-separation, so each tick commands it zero velocity and zero
+  yaw rate at the altitude it was last given. It rejoins on its own, with EVENTs
+  `GPS_LOST`/`GPS_FIX` and `TELEM_STALE:<s>`/`TELEM_FRESH`. Before 2026-11-25 such a drone was
+  simply skipped, and its send thread kept repeating its last velocity and yaw rate, blind.
+  The 1.5 s comes from every flight log: airborne telemetry never repeated for more than
+  0.53 s (p99.9) while healthy, and the 30 repeats over 2 s (up to 13.2 s, 2026-07-09) were
+  feed stalls. On the ground identical samples last much longer, which is why it only
+  applies while armed. Also on the arm edge: every drone's command is seeded with the
+  shared altitude target **before** `ENABLE_VS`, because the first Start of a session would
+  otherwise stream the constructor's throttle of 0.00 (in POSITION mode, "descend to the
+  ground") until the first control tick, a window of ~200 ms per drone on the server path.
 - **Min-separation failsafe:** `swarm_flocking.py` auto-STOPs swarming (zero velocities →
   brake → DISABLE_VS, same as GUI Stop) when any pair with a GPS fix gets closer than
   `--min-separation` (default 3 m, `MinSeparation` config key, 0 disables). Distance is
@@ -1243,7 +1257,7 @@ with one PASS / WARN / SKIP / FAIL table and `BENCH PASSED` or `BENCH FAILED` (e
 
 | Tier | Flag | Covers |
 | --- | --- | --- |
-| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; three simulated flights |
+| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; four simulated flights |
 | hardware | `--hardware` | **read-only**, drones on the ground, elevated, no controller running: the wrapper answers, per-slot telemetry is fresh/finite/has GPS, VS is off, video arrives; RC discovery, each broker, `LINK:` diagnostics, the link scan, the identity probe. It can only send `LINKDIAG` and `IDCHECK:` (a guard raises on anything else) |
 | android | `--android` | compiles both apps with Gradle (slow; Android Studio's JBR as `JAVA_HOME`) |
 
@@ -1251,7 +1265,7 @@ Files, all in `AOS server/`: `preflight_bench.py` (runner and check **registry**
 checks there), `bench/common.py` (a check prints one `RESULT:` line and exits 0 PASS, 1 FAIL,
 77 SKIP or 78 WARN), `bench/static_checks.py`, `bench/unit_checks.py`,
 `bench/sitl_scenarios.py`, `bench/sitl_run.py`, `bench/fake_ds_wrapper.py`,
-`bench/hardware_checks.py`, `bench/android_build.py`.
+`bench/hardware_checks.py`, `bench/android_build.py`, and `bench/mutants.py` (below).
 
 **The simulated flights (SITL)** run the real scripts unmodified through `bench/sitl_run.py`,
 which puts `bench/fake_ds_wrapper.py` into `sys.modules["ds_wrapper"]`, arms a **network
@@ -1260,17 +1274,36 @@ tripwire** (a non-loopback connect / sendto / DNS lookup raises `[bench] TRIPWIR
 runs. The fake fleet is kinematic in the app's VS frame, refreshes telemetry at ~5 Hz, blocks
 ~20 ms per fetch and ~200 ms per server-path send like the real server, and its **oracle**
 parses every command the way the app does and records per-phase command/fetch rates, the
-largest commanded speed / yaw rate / altitude, every one-shot, the true minimum 3D separation
-and obstacle intrusion.
+largest commanded speed / yaw rate / altitude, every one-shot, the true minimum 3D separation,
+obstacle intrusion (rectangles and polygons) and each watched shape's closest approach. Its
+telemetry gives `gimbal_yaw` a per-drone slip from `heading` and jitters the attitude, as real
+aircraft do, so code reading the wrong field fails instead of passing by coincidence, and a
+hovering drone never looks like a frozen feed.
 - `sitl_flight`: the operator's config on N drones, on the **direct-MQTT path** against fake RC
   brokers on 127.0.0.21+, with server slots cross-wired so the startup identity probe must remap.
-  Driven through the real GUI's HTTP routes and a fake joystick on UDP: arm gates (no joystick,
-  stale sha, wrong sha, drone inside an obstacle), flying at an obstacle, climb/yaw,
-  convexhull, demostitch, the vertical plane on and off, gimbal, a clip, the image-stream feed,
-  a geofence breach, a GPS dropout, joystick loss, restart, min-separation, slots re-cross-wired
-  mid-session, garbled (NaN) telemetry, shutdown; then the flight logs.
-- `sitl_rotation`: the GUI Rotation check on the server path, with drone 2 flying its commands
-  rotated 90° and drone 3 N/E-swapped: verdicts must be OK / ROTATED / SWAPPED.
+  Driven through the real GUI's HTTP routes and a fake joystick on UDP:
+  - arm gates: no joystick, stale sha, wrong sha, a drone inside a rectangle or a footprint,
+    two server slots on one RC (identity unresolvable);
+  - full stick into a building footprint (east) and a rectangle (north) until the leading drones
+    are inside the avoidance radius, then 3 s more (closest approach proven; a min-separation
+    stop there is accepted and noted), the formation reset between them while held;
+  - a map edit while swarming; climb/yaw; convexhull with point-inwards; the demostitch fan's
+    spread; the vertical plane on and off; gimbal; a clip, whose poses must take their bearing
+    from `heading`; the image-stream feed;
+  - the geofence's soft inward push, then a breach (the breached drone must leave the flock:
+    `n_neighbours` in `swarm_debug.csv`);
+  - a GPS dropout and a frozen feed with the stick held (the dropped drone must be braked), an
+    RC outage (reconnect, `VS:` rate and `LINK:` diagnostics back);
+  - joystick loss mid-manoeuvre (neutral sticks during the grace period, then STOP);
+  - restart, min-separation on a non-adjacent pair, two re-cross-wired Starts with the **GUI
+    Stop** route between them, garbled (NaN) telemetry, shutdown;
+  - then the flight logs and an intrusion check over every phase.
+- `sitl_rotation`: the GUI Rotation check on the server path: refused with two drones 2 m
+  apart (nothing armed), then with drone 2 flying its commands rotated 90° and drone 3
+  N/E-swapped: verdicts must be OK / ROTATED / SWAPPED.
+- `sitl_limits`: `--slow 0.3 --max-alt 12` on 3 drones on the server path, full stick and full
+  climb: every command within `MAX_CMD_MPS`×0.3, the altitude held at the ceiling. The
+  operator's config (`Slow` 1.0, `MaxAlt` 100) never reaches either, so `sitl_flight` cannot.
 - `sitl_joystick`: `joystick_controller.py`: VS toggle, stick response, the s2 LAND edge.
 
 Gotchas:
@@ -1281,14 +1314,34 @@ Gotchas:
   real `.pyd` would load); read their constants with `bench.common.source_constant`.
 - The server path and `joystick_controller.py` send at ~4.5 Hz by design, so those scenarios'
   rate floor is 3 Hz; the MQTT path's is 15 Hz.
-- The image-stream path is only exercised when `DroneFeedSharedMemory` does not already exist
-  (Unity or another controller holds it); otherwise that check is a WARN.
+- The image stream always runs, into a **private** section (`sitl_run.py --feed-map`, a
+  `DroneFeedSharedMemory_bench_<pid>` name), so it is tested even while Unity holds the real one
+  and Unity never sees the bench's frames.
+- Full stick into an obstacle compresses the formation: only the front drones feel the wall, the
+  stick velocity is the same for all. With 6 drones the north push usually ends in the
+  min-separation failsafe, which trips late (5 Hz telemetry: at 1.7 m for a 2.0 m setting) and
+  brakes to ~1.0 m. The bench accepts that stop (0.5 m near-collision floor there, 1.5 m
+  elsewhere) and notes it; tuning it is the "Tune obstacle avoidance" item in `TODO.md`.
+- The MQTT path's 15 Hz rate floor has little margin: the slowest loop is ~16.8 Hz (fetches,
+  6 drones, during the Start-edge identity probes). A heavily loaded PC can fail it.
 
 Logs: `bench_logs/<time>/` (one log per check plus `summary.json`; the newest 10 runs are kept,
 and the scratch data of passing checks is deleted unless `--keep`). A full default-tier pass
-writes `bench_logs/last_pass.json` with a hash of the flight sources and config;
-`dji-flocking.ps1` prints a reminder (it never blocks) when it launches code the bench has not
-passed on (`preflight_bench.py --stamp-status`).
+writes `bench_logs/last_pass.json` with a hash of everything the default tier reads: the
+flight sources and config, the app's Java, `DroneSwarmServer`'s `Dialog1Dlg.cpp`, and the sim
+repo's wire-layout sources. `dji-flocking.ps1` prints a reminder (it never blocks) when it
+launches code the bench has not passed on (`preflight_bench.py --stamp-status`, which also names
+any check that passed only as WARN or SKIP).
+
+**Does the bench still catch what it should?** `python bench/mutants.py` (opt-in, ~45 min)
+plants 27 realistic faults one at a time in a scratch copy of the working tree (a wrong field
+index, a dropped force term, a failsafe step removed, the app's axis transpose reverted, a GUI
+button wired to the wrong action, ...) and runs the checks expected to catch each. Every one
+must be CAUGHT; a MISSED mutant is a fault class that would reach the field. Run it after
+changing the bench or the code a mutant targets (a moved target reports STALE: update the
+mutant). `--list`, `--only M01,N24`. When you add a check for a new failure mode, add the
+mutant that proves it. History: on 2026-11-25 the first 21 (M01-M21) went through the then
+bench, which caught 4; after the bench was extended all 27 were caught.
 
 ### Browser GUI (`swarm_gui.py`)
 Runs in its **own** terminal (no admin, any Python ≥3.7) — it never touches `ds_wrapper`,

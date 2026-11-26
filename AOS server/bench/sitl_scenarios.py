@@ -3,6 +3,7 @@ Simulated flights for the pre-flight bench (software in the loop)
 =================================================================
     python bench/sitl_scenarios.py flight   --run-dir DIR [--drones N]
     python bench/sitl_scenarios.py rotation --run-dir DIR
+    python bench/sitl_scenarios.py limits   --run-dir DIR
     python bench/sitl_scenarios.py joystick --run-dir DIR
 
 Each scenario runs the REAL scripts (swarm_flocking.py, swarm_gui.py,
@@ -13,12 +14,25 @@ operator does: a fake joystick on UDP and the GUI's own HTTP routes.
 flight    The operator's flocking.config.psd1 (via dji-flocking.ps1
           -PrintArgs), flown on the direct-MQTT command path against fake RC
           brokers, with the server slots deliberately cross-wired so the
-          identity probe must catch and remap them. Arm gates, flying at an
-          obstacle, the three heading modes, the vertical plane, a clip, the
-          gimbal, a geofence breach, a lost GPS fix, joystick loss, the
-          min-separation stop, and a clean shutdown.
-rotation  The GUI "Rotation check" on the server command path, with one
-          aircraft flying its commands rotated 90 deg and one with N/E swapped.
+          identity probe must catch and remap them. Arm gates (no joystick,
+          stale sha, a drone inside a rectangle or a footprint, two server
+          slots on one RC), full stick into a building footprint and a
+          rectangle (closest approach proven, intrusion checked in every
+          phase), a map edit while swarming, the three heading modes with
+          point-inwards and the demostitch fan, the vertical plane, a clip
+          (pose bearing from heading, not the slipping gimbal_yaw), the
+          gimbal, the geofence's soft push and a breach (the breached drone
+          leaves the flock), a lost GPS fix and a frozen feed with the stick
+          held (the dropped drone must brake), an RC outage and reconnect,
+          joystick loss mid-manoeuvre (neutral sticks, then STOP), the
+          min-separation stop on a non-adjacent pair, two re-cross-wired
+          Starts with the GUI Stop button between, garbled telemetry, and a
+          clean shutdown.
+rotation  The GUI "Rotation check" on the server command path: refused while
+          two drones are too close, then one aircraft flying its commands
+          rotated 90 deg and one with N/E swapped.
+limits    Bench-owned settings the operator's config may never exercise:
+          --slow and the --max-alt ceiling, on the server command path.
 joystick  joystick_controller.py: VS toggle, stick response, the s2 LAND
           edge, and a clean shutdown.
 
@@ -39,12 +53,23 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bench.common import (  # noqa: E402
-    AOS, FAIL, PASS, Proc, Report, child_env, feed_map_exists, free_ports,
+    AOS, FAIL, PASS, Proc, Report, child_env, free_ports,
     http_json, launcher_args, read_feed_headers, source_constant,
     split_command, udp_send, wait_until)
 
 M_PER_DEG = 111320.0
 LAT0, LON0 = 46.5191, 6.5668           # EPFL, as the GUI's default view
+
+# The flight's map, local (north, east) metres from LAT0/LON0. The swarm
+# starts as a ring of radius ~10 m around the origin.
+RECT = (22.0, 37.0, -30.0, 30.0)        # n_min, n_max, e_min, e_max: north
+BUILDING = [(-15.0, 25.0), (15.0, 25.0), (20.0, 35.0), (0.0, 45.0),
+            (-20.0, 35.0)]              # footprint polygon: east
+FENCE = [(-60.0, -60.0), (-60.0, 60.0), (60.0, 60.0), (60.0, -60.0)]
+FAR_RECT = (-55.0, -50.0, -55.0, -50.0)  # added while swarming
+# Seconds of full stick after the leading drones enter the avoidance radius:
+# without avoidance a 3 m/s formation would then be ~3 m inside the obstacle.
+OBSTACLE_PUSH_S = 3.0
 SITL_RUN = os.path.join(AOS, "bench", "sitl_run.py")
 
 # Lines that mean something went wrong inside a child, whatever the scenario.
@@ -196,9 +221,17 @@ class Feed(object):
         self.sock.close()
 
 
-def scan_errors(rep, proc, label):
+def scan_errors(rep, proc, label, allow=()):
+    """Fail on any ERROR_PATTERNS line. allow lists (first, end, regex):
+    lines first..end-1 matching regex are expected (a fault the scenario
+    injected on purpose) and skipped."""
+    import re
+    lines = proc.text()
+    allowed = [(a, b, re.compile(rx)) for a, b, rx in allow]
     for pat in ERROR_PATTERNS:
-        hits = proc.find(pat)
+        rx = re.compile(pat)
+        hits = [l for i, l in enumerate(lines) if rx.search(l) and not any(
+            a <= i < b and arx.search(l) for a, b, arx in allowed)]
         if hits:
             rep.fail("%s printed %r (%d line(s)), first: %s"
                      % (label, pat, len(hits), hits[0].strip()[:160]))
@@ -280,13 +313,13 @@ def scenario_flight(run_dir, n_override=None):
     slow = float(flag_value(args, "--slow", 1.0))
     rep.note("operator config: %d drones, args %s" % (n, " ".join(args) or "(defaults)"))
 
-    image_stream = "--image-stream" in args or "--image-stream-pose" in args
-    if image_stream and feed_map_exists():
-        rep.warn("DroneFeedSharedMemory is already open (Unity or another "
-                 "controller) — the image-stream path is not tested this run")
-        args = [a for a in args if a not in ("--image-stream",
-                                             "--image-stream-pose")]
-        image_stream = False
+    r0_obs = float(flag_value(args, "--r0-obs", 6.0))
+    stitch_offset = float(flag_value(args, "--stitch-offset", 30.0))
+    # The image stream always runs, into a private section (sitl_run
+    # --feed-map): tested even while Unity holds the real one, and Unity
+    # never sees the bench's frames.
+    image_stream = True
+    feed_map = "DroneFeedSharedMemory_bench_%d" % os.getpid()
 
     (p_joy, p_cmd, p_feed, p_http, p_ctl, p_stop_c, p_stop_g) = free_ports(7)
     # Fake RC brokers on loopback, one per aircraft (127.0.0.21, .22, ...),
@@ -329,7 +362,7 @@ def scenario_flight(run_dir, n_override=None):
                 "--port", str(p_joy), "--cmd-port", str(p_cmd),
                 "--gui-port", str(p_feed), "--log-dir", logs,
                 "--recording-dir", rec, "--shapes-file", shapes] + args
-    if image_stream and "--image-stream" not in ctl_args and \
+    if "--image-stream" not in ctl_args and \
             "--image-stream-pose" not in ctl_args:
         ctl_args.append("--image-stream")
 
@@ -346,14 +379,16 @@ def scenario_flight(run_dir, n_override=None):
                               "--fleet", fleet_path, "--stop-port",
                               str(p_stop_c), "--max-s", "240"]
               + (["--mqtt-port", str(p_mqtt)] if use_mqtt else [])
-              + ["--"] + ctl_args,
+              + ["--feed-map", feed_map, "--"] + ctl_args,
                os.path.join(run_dir, "controller.log"))
     stub = StubCtl(p_ctl)
     joy = Joystick(p_joy)
     base = "http://127.0.0.1:%d" % p_http
+    tw = {}
     try:
         _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
-                     use_mqtt, min_sep, max_alt, slow, image_stream, rec)
+                     use_mqtt, min_sep, max_alt, slow, image_stream, rec,
+                     feed_map, r0_obs, stitch_offset, tw)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -381,11 +416,12 @@ def scenario_flight(run_dir, n_override=None):
                      % gui.p.returncode)
         ctl.kill()
         gui.kill()
-    _flight_postflight(rep, n, ctl, gui, fleet, logs)
-    return rep.finish("%d-drone flight: gates, obstacle, heading modes, "
-                      "plane, clip, fence, dropout, joystick loss, min-sep, "
-                      "shutdown all OK%s" % (n, "" if use_mqtt else
-                                            " (server command path)"))
+    _flight_postflight(rep, n, ctl, gui, fleet, logs, tw)
+    return rep.finish("%d-drone flight: gates, rect + footprint obstacles, "
+                      "heading modes, plane, clip pose, fence, GPS loss, "
+                      "frozen feed, RC outage, joystick loss, min-sep, GUI "
+                      "Stop, remap, shutdown all OK%s"
+                      % (n, "" if use_mqtt else " (server command path)"))
 
 
 def strip_flags(args, takes):
@@ -454,8 +490,45 @@ def _refusal(base, event, after):
     return wait_until(pred, 4.0)
 
 
+def _armed_cmds(stub):
+    """{drone: (north m/s, east m/s, yaw deg/s)} last VS: of every aircraft
+    with VS on."""
+    s = stub.state()
+    return {d: (v["cmd"][0], v["cmd"][1], v["cmd"][2])
+            for d, v in s.items() if v["vs_on"]}
+
+
+def _heading_spread(hdgs):
+    """Circular spread (deg) of a set of compass headings."""
+    x = sum(math.cos(math.radians(h)) for h in hdgs)
+    y = sum(math.sin(math.radians(h)) for h in hdgs)
+    mean = math.degrees(math.atan2(y, x))
+    devs = [((h - mean + 180.0) % 360.0) - 180.0 for h in hdgs]
+    return max(devs) - min(devs)
+
+
+def _reset_formation(rep, stub, base, pts, mark):
+    """Stop (the GUI button), put every drone back on its start position
+    while held, and arm again."""
+    stub.call("mark", name=mark)
+    if _meta(base).get("swarming"):
+        _post(base, {"action": "stop"})
+        rep.check(wait_until(lambda: _meta(base).get("swarming") is False,
+                             3.0), "the GUI Stop button did not stop swarming")
+    time.sleep(0.6)
+    for i, (pn, pe) in enumerate(pts):
+        stub.call("teleport", id=i + 1, n=pn, e=pe)
+    time.sleep(0.8)
+    _post(base, {"action": "start", "shapes_sha": _sha(base)})
+    rep.check(wait_until(lambda: _meta(base).get("swarming"), 8.0),
+              "could not re-arm after resetting the formation (%s)"
+              % _meta(base).get("start_refused"))
+    time.sleep(0.5)
+
+
 def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
-                 use_mqtt, min_sep, max_alt, slow, image_stream, rec):
+                 use_mqtt, min_sep, max_alt, slow, image_stream, rec, feed_map,
+                 r0_obs, stitch_offset, tw):
     pts = [(d["n"], d["e"]) for d in fleet["drones"]]
 
     # ---------------------------------------------------------------- boot
@@ -490,24 +563,29 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                   "did not reach the GUI)")
 
     # ---------------------------------------------------------------- map
+    # A rectangle north (drawn), a building footprint east (a polygon, as
+    # Pick building and the automatic map store them) and the geofence.
     stub.call("mark", name="map")
     rep.phase("map")
-    obst = (22.0, 37.0, -30.0, 30.0)          # n_min, n_max, e_min, e_max
-    fence = [(-60.0, -60.0), (-60.0, 60.0), (60.0, 60.0), (60.0, -60.0)]
-    la1, lo1 = latlon(obst[0], obst[2])
-    la2, lo2 = latlon(obst[1], obst[3])
+    la1, lo1 = latlon(RECT[0], RECT[2])
+    la2, lo2 = latlon(RECT[1], RECT[3])
     st, r = _post(base, {"action": "add_obstacle", "lat1": la1, "lon1": lo1,
                          "lat2": la2, "lon2": lo2, "label": "bench wall"})
     rep.check(st == 200 and r and r.get("ok"), "add_obstacle failed: %s %s"
               % (st, r))
+    st, r = _post(base, {"action": "add_building",
+                         "vertices": [list(latlon(*p)) for p in BUILDING],
+                         "label": "bench building", "source": "bench"})
+    rep.check(st == 200 and r and r.get("ok"), "add_building failed: %s %s"
+              % (st, r))
     st, r = _post(base, {"action": "set_geofence",
-                         "vertices": [list(latlon(*p)) for p in fence]})
+                         "vertices": [list(latlon(*p)) for p in FENCE]})
     rep.check(st == 200 and r and r.get("ok"), "set_geofence failed: %s %s"
               % (st, r))
-    stub.call("watch", rects=[list(obst)], fence=[list(p) for p in fence])
+    _watch(stub, fence=True)
     synced = wait_until(lambda: (_telemetry(base) or {}).get(
         "shapes_sync", {}).get("state") == "synced" and
-        (_meta(base).get("shapes_counts") or {}).get("obstacles") == 1, 6.0)
+        (_meta(base).get("shapes_counts") or {}).get("obstacles") == 2, 6.0)
     rep.check(synced, "controller never loaded the GUI's shapes (sync state "
               "%s)" % ((_telemetry(base) or {}).get("shapes_sync")))
 
@@ -527,14 +605,32 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     udp_send(p_cmd, json.dumps({"action": "start", "shapes_sha": "0" * 16}))
     rep.check(_refusal(base, "START_REFUSED_SHAPES", t),
               "controller armed with a shapes sha that is not the file's")
-    stub.call("teleport", id=1, n=(obst[0] + obst[1]) / 2, e=0.0)
-    time.sleep(0.6)
-    t = time.time()
-    _post(base, {"action": "start", "shapes_sha": _sha(base)})
-    rep.check(_refusal(base, "START_REFUSED_INSIDE_OBSTACLE", t),
-              "Start with a drone inside an obstacle was not refused")
-    stub.call("teleport", id=1, n=pts[0][0], e=pts[0][1])
-    time.sleep(0.6)
+    for label, (tn, te) in (("rectangle", ((RECT[0] + RECT[1]) / 2, 0.0)),
+                            ("building footprint", (0.0, 35.0))):
+        stub.call("teleport", id=1, n=tn, e=te)
+        time.sleep(0.6)
+        t = time.time()
+        _post(base, {"action": "start", "shapes_sha": _sha(base)})
+        rep.check(_refusal(base, "START_REFUSED_INSIDE_OBSTACLE", t),
+                  "Start with a drone inside the %s was not refused" % label)
+        stub.call("teleport", id=1, n=pts[0][0], e=pts[0][1])
+        time.sleep(0.6)
+    if use_mqtt and n >= 2:
+        # Two server slots on one RC: the identity probe cannot resolve it,
+        # and arming would close drone n's loops on drone n-1's telemetry.
+        bad = dict(slot_map)
+        bad[n] = slot_map[n - 1]
+        stub.call("slot_map", map={str(k): v for k, v in bad.items()})
+        t = time.time()
+        _post(base, {"action": "start", "shapes_sha": _sha(base)})
+        rep.check(wait_until(lambda: (lambda r: r if r and r.get("event") ==
+                                      "START_REFUSED_IDENTITY" and
+                                      r.get("t", 0) >= t else None)(
+            _meta(base).get("start_refused")), 12.0),
+            "Start armed although the identity probe could not resolve two "
+            "server slots on one RC")
+        stub.call("slot_map", map={str(k): v for k, v in slot_map.items()})
+        time.sleep(0.6)
     rep.check(not stub.events("ENABLE_VS"),
               "ENABLE_VS went out during a refused Start")
 
@@ -552,24 +648,59 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     rep.check(all(state[d]["vs_on"] for d in state),
               "VS not on for every simulated aircraft after Start")
 
-    # ---------------------------------------------------------------- fly
-    stub.call("mark", name="fly at obstacle")
-    rep.phase("fly at obstacle")
-    c0 = _centroid(stub.state())
-    joy.set(lx=0.6)
-    time.sleep(6.0)
-    joy.set(lx=0.0)
-    time.sleep(2.0)
-    c1 = _centroid(stub.state())
-    p = stub.phase()
-    rep.check(c1[0] - c0[0] > 4.0, "swarm did not fly north on the stick "
-              "(moved %.1f m)" % (c1[0] - c0[0]))
-    rep.check(not p["intrusions"], "drones entered the obstacle: %s"
-              % p["intrusions"])
-    rep.check(_meta(base).get("swarming"), "swarming stopped while flying "
-              "at the obstacle (start_refused=%s)"
-              % _meta(base).get("start_refused"))
-    _check_bounds(rep, p, max_alt, slow)
+    # -------------------------------------------------------- obstacles
+    # Full stick at each obstacle until the leading drones are inside the
+    # avoidance radius, then OBSTACLE_PUSH_S more: without avoidance the
+    # formation flies on rigidly and ends up metres inside. With it, the
+    # front drones stop and the rest keep closing on them (the stick is the
+    # same for every drone; only the front ones feel the wall), so a long
+    # push can end in the min-separation failsafe. That stop is the failsafe
+    # working and is accepted here; intrusion is checked either way.
+    # The formation is then reset to its start layout while held.
+    for phase_name, shape, stick, axis in (
+            ("fly east at building", "building", {"ly": 1.0}, 1),
+            ("fly north at wall", "rect0", {"lx": 1.0}, 0)):
+        stub.call("mark", name=phase_name)
+        rep.phase(phase_name)
+        m = ctl.mark()
+        c0 = _centroid(stub.state())
+        joy.set(**stick)
+        t_end, t_in = time.time() + 15.0, None
+        while time.time() < t_end:
+            close = ((stub.phase() or {}).get("closest", {}).get(shape)
+                     or [None])[0]
+            if t_in is None and close is not None and close < r0_obs:
+                t_in = time.time()
+            if t_in is not None and time.time() - t_in > OBSTACLE_PUSH_S:
+                break
+            if not _meta(base).get("swarming"):
+                break
+            time.sleep(0.2)
+        joy.set(**{k: 0.0 for k in stick})
+        time.sleep(1.5)
+        c1 = _centroid(stub.state())
+        p = stub.phase()
+        moved = c1[axis] - c0[axis]
+        rep.check(moved > 4.0, "%s: the swarm moved only %.1f m on the stick"
+                  % (phase_name, moved))
+        rep.check(not p["intrusions"], "%s: drones entered the obstacle: %s"
+                  % (phase_name, p["intrusions"]))
+        close = (p["closest"].get(shape) or [None])[0]
+        rep.check(close is not None and close < r0_obs,
+                  "%s: closest approach %s m, never inside the %.1f m "
+                  "avoidance radius - this step tested nothing"
+                  % (phase_name, close, r0_obs))
+        if not _meta(base).get("swarming"):
+            why = ctl.find(r"\[FAILSAFE\]", m)
+            if rep.check(why and "drones" in why[0], "swarming stopped during "
+                         "'%s', and not by the min-separation failsafe: %s"
+                         % (phase_name, why[0].strip() if why else
+                            _meta(base).get("start_refused"))):
+                rep.note("%s: the formation compressed against the obstacle "
+                         "until the min-separation failsafe stopped it (%s)"
+                         % (phase_name, why[0].strip()))
+        _check_bounds(rep, p, max_alt, slow)
+        _reset_formation(rep, stub, base, pts, "%s reset" % phase_name)
 
     # ----------------------------------------------------- heading modes
     stub.call("mark", name="climb and yaw")
@@ -589,8 +720,21 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     stub.call("mark", name="convexhull")
     rep.phase("convexhull")
     _post(base, {"action": "heading", "value": "convexhull"})
-    time.sleep(6.0)
+    # A map edit while swarming must reach the controller without a Start.
+    la1, lo1 = latlon(FAR_RECT[0], FAR_RECT[2])
+    la2, lo2 = latlon(FAR_RECT[1], FAR_RECT[3])
+    st, r = _post(base, {"action": "add_obstacle", "lat1": la1, "lon1": lo1,
+                         "lat2": la2, "lon2": lo2, "label": "bench far"})
+    rep.check(st == 200 and r and r.get("ok"), "add_obstacle while swarming "
+              "failed: %s %s" % (st, r))
+    _watch(stub, fence=True, far=True)
+    rep.check(wait_until(lambda: (_meta(base).get("shapes_counts") or {}).get(
+        "obstacles") == 3 and (_telemetry(base) or {}).get(
+        "shapes_sync", {}).get("state") == "synced", 5.0),
+        "an obstacle added while swarming never reached the controller")
+    time.sleep(4.0)
     meta = _meta(base)
+    rep.check(meta.get("swarming"), "a map edit while swarming stopped it")
     rep.check(meta.get("heading_mode") == "convexhull",
               "heading mode is %r, not convexhull" % meta.get("heading_mode"))
     boundary = meta.get("hull_boundary") or []
@@ -602,17 +746,35 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
         rep.check(angdiff(s[d]["hdg"], out) < 35.0,
                   "hull drone %d faces %.0f deg, outward is %.0f"
                   % (d, s[d]["hdg"], out))
+    stub.call("mark", name="point inwards")
+    _post(base, {"action": "point_inwards", "value": True})
+    time.sleep(6.5)
+    meta = _meta(base)
+    s = stub.state()
+    cn, ce = _centroid(s)
+    for d in meta.get("hull_boundary") or []:
+        inward = bearing(cn - s[d]["n"], ce - s[d]["e"])
+        rep.check(angdiff(s[d]["hdg"], inward) < 35.0,
+                  "point-inwards: hull drone %d faces %.0f deg, inward is %.0f"
+                  % (d, s[d]["hdg"], inward))
+    _post(base, {"action": "point_inwards", "value": False})
 
     stub.call("mark", name="demostitch")
     rep.phase("demostitch")
     _post(base, {"action": "heading", "value": "demostitch"})
-    time.sleep(3.0)
+    time.sleep(5.0)
     meta = _meta(base)
     rep.check(meta.get("heading_mode") == "demostitch",
               "heading mode is %r, not demostitch" % meta.get("heading_mode"))
     if n % 2 == 1:
         rep.check(meta.get("stitch_centre") is not None,
                   "demostitch published no centre drone for odd N")
+    if n >= 2:
+        spread = _heading_spread([v["hdg"] for v in stub.state().values()])
+        want = stitch_offset * (n - 1) * 0.6
+        rep.check(spread > want, "demostitch: headings span only %.0f deg; "
+                  "a %d-drone fan at %.0f deg/rank should span ~%.0f"
+                  % (spread, n, stitch_offset, stitch_offset * (n - 1)))
     _post(base, {"action": "heading", "value": "manual"})
     time.sleep(1.0)
 
@@ -653,8 +815,9 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     rep.check(all(abs(s[d]["cmd"][4] + 45.0) < 0.01 for d in s),
               "gimbal slider did not reach every drone's VS: stream")
     if image_stream:
-        hdrs = read_feed_headers(n)
-        rep.check(hdrs is not None, "DroneFeedSharedMemory was never created")
+        hdrs = read_feed_headers(n, name=feed_map)
+        rep.check(hdrs is not None, "the image-stream section was never "
+                  "created")
         for d, (fid, _hdg, ctime) in sorted((hdrs or {}).items()):
             rep.check(fid == d - 1 and ctime > 0, "feed block %d not written "
                       "(droneId=%s capture_time=%s)" % (d, fid, ctime))
@@ -676,14 +839,24 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
             rows = csv_rows(os.path.join(clips[-1], "drone%d_frames.csv" % d))
             rep.check(len(rows) >= 10, "drone %d frame index has only %d "
                       "rows" % (d, len(rows)))
+        _check_clip_pose(rep, clips[-1], n)
 
     # ------------------------------------------------------ geofence
-    stub.call("mark", name="fence breach")
-    rep.phase("geofence breach")
+    stub.call("mark", name="fence approach")
+    rep.phase("geofence")
     k = n
-    stub.call("teleport", id=k, n=80.0, e=0.0)
+    s = stub.state()
+    cn, ce = _centroid(s, [d for d in s if d != k])
+    edge_e = max(p[1] for p in FENCE)
+    stub.call("teleport", id=k, n=cn, e=edge_e - 2.5)
+    tw["fence_approach"] = (time.time() + 0.4, None, k)
+    time.sleep(1.5)
+    tw["fence_approach"] = (tw["fence_approach"][0], time.time(), k)
+    stub.call("mark", name="fence breach")
+    stub.call("teleport", id=k, n=max(p[0] for p in FENCE) + 20.0, e=0.0)
     removed = wait_until(lambda: k in (_meta(base).get("removed") or []), 3.0)
     rep.check(removed, "drone %d outside the geofence was not removed" % k)
+    t_removed = time.time()
     time.sleep(1.0)
     dis = sorted({e[1] for e in stub.events("DISABLE_VS")})
     rep.check(dis == [k], "DISABLE_VS went to %s, expected only drone %d"
@@ -693,25 +866,90 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     s = stub.state()
     cn, ce = _centroid(s, [d for d in s if d != k])
     stub.call("teleport", id=k, n=cn - 20.0, e=ce)
+    time.sleep(1.0)
+    tw["fenced_out"] = (t_removed + 0.5, time.time(), k)
 
-    # ------------------------------------------------------- dropout
-    stub.call("mark", name="gps dropout")
-    rep.phase("GPS dropout")
-    j = 2
-    m = ctl.mark()
-    stub.call("nofix", id=j, s=3.0)
-    time.sleep(4.5)
-    rep.check(ctl.find(r"\[drone %d\] dropped from swarm" % j, m),
-              "drone %d with 3 satellites was not dropped from the swarm" % j)
-    rep.check(ctl.find(r"\[drone %d\] GPS fix acquired" % j, m),
-              "drone %d did not rejoin after its fix came back" % j)
-    rep.check(_meta(base).get("swarming"), "a GPS dropout stopped the swarm")
+    # ---------------------------------------- GPS dropout, frozen feed
+    # The stick is held, so a dropped drone that kept its last command would
+    # still be flying it: it must be braked instead.
+    for phase_name, j, op, gone, back in (
+            ("gps dropout", 2 if n >= 3 else 1, "nofix",
+             r"\[drone %d\] dropped from swarm: sats=",
+             r"\[drone %d\] GPS fix acquired"),
+            ("frozen telemetry", 3 if n >= 4 else 1, "freeze",
+             r"\[drone %d\] dropped from swarm: telemetry frozen",
+             r"\[drone %d\] telemetry flowing again")):
+        stub.call("mark", name=phase_name)
+        rep.phase(phase_name)
+        m = ctl.mark()
+        joy.set(lx=-0.5)
+        time.sleep(0.8)
+        stub.call(op, id=j, s=4.0)
+        rep.check(ctl.wait_for(gone % j, 3.5, m),
+                  "drone %d was not dropped from the swarm" % j)
+        time.sleep(1.0)
+        cmds = _armed_cmds(stub)
+        mine = cmds.get(j)
+        rep.check(mine is not None and math.hypot(mine[0], mine[1]) < 0.05
+                  and abs(mine[2]) < 0.5,
+                  "drone %d, dropped from the swarm, is still commanded %s "
+                  "(it should be braked: no position, no failsafes)"
+                  % (j, mine and tuple(round(v, 2) for v in mine)))
+        others = [math.hypot(c[0], c[1]) for d, c in cmds.items() if d != j]
+        rep.check(others and max(others) > 0.5, "the rest of the swarm was "
+                  "not flying the stick (%s)" % others)
+        joy.set(lx=0.0)
+        rep.check(ctl.wait_for(back % j, 6.0, m),
+                  "drone %d did not rejoin after its feed came back" % j)
+        rep.check(_meta(base).get("swarming"),
+                  "'%s' on one drone stopped the swarm" % phase_name)
+        time.sleep(0.5)
+
+    # ------------------------------------------------------- RC outage
+    if use_mqtt:
+        stub.call("mark", name="rc outage")
+        rep.phase("RC outage")
+        r_ = 1
+        m = ctl.mark()
+        stub.call("rc_outage", id=r_, s=2.5)
+        back = ctl.wait_for(r"\[mqtt-cmd %d\] connected" % r_, 15.0, m)
+        rep.check(back, "the command channel to RC %d never reconnected "
+                  "after a 2.5 s outage" % r_)
+        tw.setdefault("allow", []).append(
+            (m, ctl.mark(), r"\[mqtt-cmd %d\] publish" % r_))
+        stub.call("mark", name="after rc outage")
+        time.sleep(2.5)
+        p = stub.phase()
+        hz = p["vs_hz"].get(str(r_), 0.0)
+        rep.check(hz >= 15.0, "VS: to drone %d only %.1f Hz after its RC "
+                  "came back" % (r_, hz))
+        link = wait_until(lambda: (_meta(base).get("link") or {}).get(
+            str(r_), {}).get("sq") is not None, 4.0)
+        rep.check(link, "link diagnostics from RC %d did not resume after "
+                  "the reconnect (diag topic not resubscribed?)" % r_)
+        rep.check(_meta(base).get("swarming"), "an RC outage stopped the "
+                  "swarm")
 
     # ------------------------------------------------- joystick loss
+    # Lost mid-manoeuvre: the swarm must fly NEUTRAL sticks during the grace
+    # period, not the last packet's.
     stub.call("mark", name="joystick loss")
     rep.phase("joystick loss")
     m = ctl.mark()
+    joy.set(lx=-0.6, az=0.5)
+    time.sleep(1.0)
     joy.enabled = False
+    time.sleep(2.0)
+    cmds = _armed_cmds(stub)
+    if rep.check(cmds and _meta(base).get("swarming"),
+                 "the swarm stopped within 2 s of losing the joystick"):
+        vn = sum(c[0] for c in cmds.values()) / len(cmds)
+        yaw = sum(abs(c[2]) for c in cmds.values()) / len(cmds)
+        rep.check(abs(vn) < 0.4 and yaw < 12.0,
+                  "with the joystick lost the swarm still flies the last "
+                  "stick (mean north %.2f m/s, mean |yaw| %.0f deg/s)"
+                  % (vn, yaw))
+    joy.set(lx=0.0, az=0.0)
     stopped = wait_until(lambda: _meta(base).get("swarming") is False, 8.0)
     rep.check(stopped, "swarm kept flying with no joystick")
     rep.check(ctl.find(r"\[joystick\] LOST", m), "no JOYSTICK LOST report")
@@ -728,7 +966,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     joy.enabled = True
     time.sleep(0.8)
     _post(base, {"action": "start", "shapes_sha": _sha(base)})
-    rep.check(wait_until(lambda: _meta(base).get("swarming"), 5.0),
+    rep.check(wait_until(lambda: _meta(base).get("swarming"), 8.0),
               "swarming did not restart")
     time.sleep(1.5)
     rep.check(_meta(base).get("removed") == [],
@@ -738,43 +976,58 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
               "all (the fenced-out drone too)" % en)
     stub.call("mark", name="min-separation")
     rep.phase("min-separation")
+    # A pair that is neither drone 1's nor adjacent in id order.
+    a_, b_ = (2, n) if n >= 4 else (1, n)
     s = stub.state()
-    stub.call("teleport", id=1, n=s[2]["n"], e=s[2]["e"] + 1.0,
-              alt=s[2]["alt"])
+    stub.call("teleport", id=a_, n=s[b_]["n"], e=s[b_]["e"] + 1.0,
+              alt=s[b_]["alt"])
     stopped = wait_until(lambda: _meta(base).get("swarming") is False, 3.0)
-    rep.check(stopped, "two drones 1 m apart did not stop the swarm "
-              "(min-separation %.1f m)" % min_sep)
+    rep.check(stopped, "drones %d and %d 1 m apart did not stop the swarm "
+              "(min-separation %.1f m)" % (a_, b_, min_sep))
     time.sleep(1.0)
     dis = sorted({e[1] for e in stub.events("DISABLE_VS")})
     rep.check(dis == list(range(1, n + 1)),
               "after the min-separation stop DISABLE_VS reached %s" % dis)
     s = stub.state()
-    stub.call("teleport", id=1, n=s[2]["n"], e=s[2]["e"] - 12.0)
+    stub.call("teleport", id=a_, n=s[b_]["n"], e=s[b_]["e"] - 12.0)
     time.sleep(0.6)
 
-    # ------------------------------------- re-cross-wired mid-session
+    # -------------------- re-cross-wired mid-session, twice, GUI Stop between
     # An RC re-plugged / a server slot reconnected while held: the Start-edge
     # identity probe must remap telemetry and the swarm must then arm and
     # fly normally (not trip a failsafe on telemetry from the old slots).
+    # Swapped, then swapped back after the operator's own Stop button.
     if use_mqtt and n >= 3:
-        stub.call("mark", name="re-cross-wired start")
-        rep.phase("re-cross-wired Start")
         a_, b_ = n - 1, n
-        new_map = dict(slot_map)
-        new_map[a_], new_map[b_] = slot_map[b_], slot_map[a_]
-        stub.call("slot_map", map={str(k): v for k, v in new_map.items()})
-        m = ctl.mark()
-        _post(base, {"action": "start", "shapes_sha": _sha(base)})
-        rep.check(ctl.wait_for(r"\[idcheck\] MISMATCH DETECTED", 5.0, m),
-                  "the Start-edge identity probe did not catch slots %d/%d "
-                  "swapped mid-session" % (a_, b_))
-        armed = wait_until(lambda: _meta(base).get("swarming"), 5.0)
-        time.sleep(3.0)
-        trips = ctl.find(r"\[FAILSAFE\]", m)
-        rep.check(armed and _meta(base).get("swarming") and not trips,
-                  "after a remap on Start the swarm did not keep flying: %s"
-                  % (trips[0].strip() if trips else
-                     "swarming=%s" % _meta(base).get("swarming")))
+        swapped = dict(slot_map)
+        swapped[a_], swapped[b_] = slot_map[b_], slot_map[a_]
+        for i, smap in enumerate((swapped, slot_map)):
+            stub.call("mark", name="re-cross-wired start %d" % (i + 1))
+            rep.phase("re-cross-wired Start %d" % (i + 1))
+            stub.call("slot_map", map={str(k): v for k, v in smap.items()})
+            m = ctl.mark()
+            _post(base, {"action": "start", "shapes_sha": _sha(base)})
+            rep.check(ctl.wait_for(r"\[idcheck\] MISMATCH DETECTED", 8.0, m),
+                      "the Start-edge identity probe did not catch slots "
+                      "%d/%d swapped mid-session" % (a_, b_))
+            armed = wait_until(lambda: _meta(base).get("swarming"), 8.0)
+            time.sleep(3.0)
+            trips = ctl.find(r"\[FAILSAFE\]", m)
+            rep.check(armed and _meta(base).get("swarming") and not trips,
+                      "after a remap on Start the swarm did not keep flying: "
+                      "%s" % (trips[0].strip() if trips else
+                              "swarming=%s" % _meta(base).get("swarming")))
+            stub.call("mark", name="gui stop %d" % (i + 1))
+            st, _r = _post(base, {"action": "stop"})
+            rep.check(st == 200, "the GUI rejected Stop (%s)" % st)
+            rep.check(wait_until(lambda: _meta(base).get("swarming") is False,
+                                 3.0), "the GUI Stop button did not stop "
+                      "swarming")
+            time.sleep(1.0)
+            dis = sorted({e[1] for e in stub.events("DISABLE_VS")})
+            rep.check(dis == list(range(1, n + 1)),
+                      "after the GUI Stop DISABLE_VS reached %s, expected all"
+                      % dis)
 
     # -------------------------------------------- garbled telemetry
     # One sample with a NaN position or heading from one drone, with no
@@ -784,13 +1037,13 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     stub.call("mark", name="garble setup")
     rep.phase("garbled telemetry")
     _post(base, {"action": "clear_geofence"})
-    stub.call("watch", rects=[list(r) for r in [(22.0, 37.0, -30.0, 30.0)]],
-              fence=None)
-    wait_until(lambda: (_meta(base).get("shapes_counts") or {}).get(
-        "fence_vertices") == 0, 5.0)
+    _watch(stub, fence=False, far=True)
+    rep.check(wait_until(lambda: (_meta(base).get("shapes_counts") or {}).get(
+        "fence_vertices") == 0, 5.0),
+        "clearing the geofence never reached the controller")
     if not _meta(base).get("swarming"):
         _post(base, {"action": "start", "shapes_sha": _sha(base)})
-        wait_until(lambda: _meta(base).get("swarming"), 5.0)
+        wait_until(lambda: _meta(base).get("swarming"), 8.0)
     time.sleep(1.0)
     if rep.check(_meta(base).get("swarming"), "could not arm for the "
                  "garbled-telemetry step"):
@@ -800,7 +1053,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
         _check_bounds(rep, stub.phase(), max_alt, slow)
         if not _meta(base).get("swarming"):
             _post(base, {"action": "start", "shapes_sha": _sha(base)})
-            wait_until(lambda: _meta(base).get("swarming"), 5.0)
+            wait_until(lambda: _meta(base).get("swarming"), 8.0)
             time.sleep(1.0)
         stub.call("mark", name="garbled heading")
         stub.call("garble", id=2, field="heading", value="NaN", s=0.6)
@@ -815,6 +1068,51 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                       "still yawing at %.0f deg/s, 2 s after one NaN heading "
                       "sample (the shared target heading never recovers)"
                       % spin)
+
+
+def _watch(stub, fence, far=False):
+    polys = {"building": [list(p) for p in BUILDING]}
+    rects = [list(RECT)] + ([list(FAR_RECT)] if far else [])
+    stub.call("watch", rects=rects, polys=polys,
+              fence=[list(p) for p in FENCE] if fence else None)
+
+
+def _check_clip_pose(rep, clip, n):
+    """The recorded camera bearing must come from `heading`, never from
+    `gimbal_yaw` (which slips per aircraft; the fake fleet makes it slip)."""
+    try:
+        with open(os.path.join(clip, "session.json"), encoding="utf-8") as f:
+            meta = (json.load(f) or {}).get("meta") or {}
+    except (OSError, ValueError) as e:
+        rep.fail("clip session.json unreadable: %s" % e)
+        return
+    rep.check(meta.get("pose_yaw_source") == "heading",
+              "the clip's poses took their bearing from %r, not 'heading' "
+              "(the gimbal-yaw gotcha)" % meta.get("pose_yaw_source"))
+    sys.path.insert(0, AOS)
+    from dji_camera_pose import quat_from_gimbal
+
+    def dot(a, b):
+        return abs(sum(x * y for x, y in zip(a, b)))
+    good = bad = 0
+    for d in range(1, n + 1):
+        for row in csv_rows(os.path.join(clip, "drone%d_frames.csv" % d)):
+            try:
+                if int(float(row["pose_status"])) == 0:
+                    continue
+                q = [float(row[k]) for k in ("quat_x", "quat_y", "quat_z",
+                                             "quat_w")]
+                gp, gr = float(row["gimbal_pitch"]), float(row["gimbal_roll"])
+                qh = quat_from_gimbal(float(row["heading"]), gp, gr)
+                qg = quat_from_gimbal(float(row["gimbal_yaw"]), gp, gr)
+            except (KeyError, ValueError, TypeError):
+                continue
+            if dot(q, qh) > 0.9999:
+                good += 1
+            elif dot(q, qg) > 0.9999:
+                bad += 1
+    rep.check(good > 0 and bad == 0, "clip poses: %d frames match the "
+              "heading, %d match gimbal_yaw instead" % (good, bad))
 
 
 def _check_bounds(rep, phase, max_alt, slow):
@@ -833,9 +1131,19 @@ def _check_bounds(rep, phase, max_alt, slow):
                       "(ceiling %.0f)" % (did, hi, max_alt))
 
 
-def _flight_postflight(rep, n, ctl, gui, fleet, logs):
+def _debug_rows(sess):
+    out = []
+    for r in csv_rows(os.path.join(sess, "swarm_debug.csv")):
+        try:
+            out.append((float(r["t_epoch"]), int(r["drone_id"]), r))
+        except (KeyError, ValueError, TypeError):
+            pass
+    return out
+
+
+def _flight_postflight(rep, n, ctl, gui, fleet, logs, tw):
     rep.phase("post-flight")
-    scan_errors(rep, ctl, "controller")
+    scan_errors(rep, ctl, "controller", allow=tw.get("allow", []))
     scan_errors(rep, gui, "GUI")
     try:
         with open(fleet["oracle"], encoding="utf-8") as f:
@@ -846,16 +1154,30 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs):
     for err in stats.get("errors", [])[:5]:
         rep.fail("fleet oracle (%s, drone %s): %s"
                  % (err["phase"], err["drone"], err["msg"]))
-    worst = check_rates(rep, stats)
+    worst = check_rates(rep, stats, skip=("boot", "shutdown", "rc outage"))
     if worst:
         rep.note("slowest loop: %s %.1f Hz (drone %s, phase '%s')"
                  % (worst[1], worst[0], worst[2], worst[3]))
-    safe = {"fly at obstacle", "climb and yaw", "convexhull", "demostitch",
-            "plane on", "plane off", "gimbal and clip", "gps dropout"}
+    # No drone may be inside an obstacle in any phase, not only the one that
+    # flies at it (only the arm-gate step teleports a drone inside on purpose).
     for p in stats.get("phases", []):
-        if p["name"] in safe and p["min_sep"]:
+        if p["name"] != "gates" and p.get("intrusions"):
+            rep.fail("drones inside an obstacle in phase '%s': %s"
+                     % (p["name"], p["intrusions"]))
+    # Closest any pair may come, per phase. Nothing should bring drones
+    # together in most phases. A full-stick obstacle push may compress the
+    # formation into the min-separation failsafe, which trips late (5 Hz
+    # telemetry) and brakes over ~0.7 m, so there only a near-collision fails.
+    floor = dict.fromkeys(
+        ("climb and yaw", "convexhull", "point inwards", "demostitch",
+         "plane on", "plane off", "gimbal and clip", "gps dropout",
+         "frozen telemetry", "rc outage", "after rc outage"), 1.5)
+    floor.update(dict.fromkeys(("fly east at building", "fly north at wall"),
+                               0.5))
+    for p in stats.get("phases", []):
+        if p["name"] in floor and p["min_sep"]:
             d, a, b = p["min_sep"]
-            if d < 1.5:
+            if d < floor[p["name"]]:
                 rep.fail("drones %d-%d came within %.2f m in phase '%s'"
                          % (a, b, d, p["name"]))
     last = stats["phases"][-1]
@@ -880,20 +1202,49 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs):
     for want in ("START_REFUSED_NO_JOYSTICK", "START_REFUSED_SHAPES",
                  "START_REFUSED_INSIDE_OBSTACLE", "ENABLE_VS", "DISABLE_VS",
                  "HEADING_MODE:convexhull", "HEADING_MODE:demostitch",
-                 "PLANE_MODE:True", "FENCE_BREACH", "FENCE_DISABLE_VS",
-                 "JOYSTICK_LOST", "CLIP_STOP"):
+                 "POINT_INWARDS:True", "PLANE_MODE:True", "FENCE_BREACH",
+                 "FENCE_DISABLE_VS", "JOYSTICK_LOST", "CLIP_STOP", "GPS_LOST",
+                 "GPS_FIX", "TELEM_FRESH"):
         rep.check(any(e == want or e.startswith(want) for e in events),
                   "flight log has no %s event" % want)
     for prefix in ("PLANE_ENTER", "JOYSTICK_LOST_STOP", "MINSEP_STOP",
-                   "CLIP_START", "GIMBAL_PITCH"):
+                   "CLIP_START", "GIMBAL_PITCH", "TELEM_STALE"):
         rep.check(any(e.startswith(prefix) for e in events),
                   "flight log has no %s event" % prefix)
-    dbg = csv_rows(os.path.join(sess, "swarm_debug.csv"))
-    rep.check(len(dbg) > 100, "swarm_debug.csv has only %d rows" % len(dbg))
-    obs = [float(r["v_n_obs"]) for r in dbg if r.get("v_n_obs") not in
-           (None, "", "None")]
-    rep.check(obs and min(obs) < -0.05, "obstacle repulsion never engaged "
-              "(the drawn obstacle did not reach the control law)")
+    if any(e.startswith("IDCHECK") for e in events):
+        rep.check("START_REFUSED_IDENTITY" in events or any(
+            e.startswith("START_REFUSED_IDENTITY") for e in events),
+            "flight log has no START_REFUSED_IDENTITY event")
+    rows = _debug_rows(sess)
+    rep.check(len(rows) > 100, "swarm_debug.csv has only %d rows" % len(rows))
+
+    def col(r, k):
+        v = r.get(k)
+        return None if v in (None, "", "None") else float(v)
+    obs_n = [col(r, "v_n_obs") for _, _, r in rows]
+    obs_e = [col(r, "v_e_obs") for _, _, r in rows]
+    rep.check(min([v for v in obs_n if v is not None] or [0.0]) < -0.05,
+              "the wall's repulsion never engaged (the drawn rectangle did "
+              "not reach the control law)")
+    rep.check(min([v for v in obs_e if v is not None] or [0.0]) < -0.05,
+              "the building's repulsion never engaged (the polygon did not "
+              "reach the control law)")
+    fa = tw.get("fence_approach")
+    if fa and fa[1]:
+        t0, t1, k = fa
+        push = [col(r, "v_e_obs") for t, d, r in rows
+                if d == k and t0 <= t <= t1 and col(r, "v_e_obs") is not None]
+        rep.check(push and min(push) < -0.2, "a drone 2.5 m inside the "
+                  "geofence got no inward push from it (v_e_obs %s)"
+                  % (min(push) if push else "never logged"))
+    fo = tw.get("fenced_out")
+    if fo:
+        t0, t1, k = fo
+        nb = [int(float(r["n_neighbours"])) for t, d, r in rows
+              if d != k and t0 <= t <= t1 and r.get("n_neighbours")]
+        rep.check(nb and max(nb) <= n - 2, "a fenced-out drone was still a "
+                  "flocking neighbour (n_neighbours up to %s with %d drones)"
+                  % (max(nb) if nb else "?", n))
 
 
 # ----------------------------------------------------- scenario: rotation
@@ -929,13 +1280,34 @@ def scenario_rotation(run_dir):
             raise RuntimeError("no controller")
         rep.check(wait_until(lambda: feed.count > 3, 5.0),
                   "no telemetry feed datagrams")
+        # Two drones 2 m apart: the probe's pulses could collide them, so it
+        # must refuse without arming anything.
+        stub.call("mark", name="rotation refused")
+        rep.phase("rotation check refused")
+        stub.call("teleport", id=2, n=0.0, e=-13.0)
+        time.sleep(0.8)
+        t_req = time.time()
+        udp_send(p_cmd, json.dumps({"action": "rotation_check"}))
+        refused = wait_until(lambda: (lambda r: r if r.get("state") ==
+                                      "refused" and r.get("t", 0) >= t_req
+                                      else None)(
+            feed.meta().get("rotation_check") or {}), 6.0, step=0.25)
+        rep.check(refused, "the rotation check did not refuse with drones 2 m "
+                  "apart (state %s)" % feed.meta().get("rotation_check"))
+        time.sleep(1.0)
+        rep.check(not stub.events("ENABLE_VS"), "the refused rotation check "
+                  "still armed a drone")
+        stub.call("teleport", id=2, n=0.0, e=0.0)
+        time.sleep(0.8)
         stub.call("rotate", id=2, deg=90.0)
         stub.call("swap", id=3, on=True)
         stub.call("mark", name="rotation check")
         rep.phase("rotation check")
+        t_req = time.time()
         udp_send(p_cmd, json.dumps({"action": "rotation_check"}))
         done = wait_until(lambda: (lambda r: r if r.get("state") in
-                                   ("done", "refused") else None)(
+                                   ("done", "refused") and
+                                   r.get("t", 0) >= t_req else None)(
             feed.meta().get("rotation_check") or {}), 60.0, step=0.25)
         if rep.check(done, "rotation check never finished: %s"
                      % feed.meta().get("rotation_check")):
@@ -976,6 +1348,101 @@ def scenario_rotation(run_dir):
         rep.fail("no oracle file: %s" % e)
     return rep.finish("rotation check: OK / ROTATED / SWAPPED verdicts "
                       "correct on the server command path")
+
+
+# ------------------------------------------------------- scenario: limits
+
+LIMITS_SLOW = 0.3
+LIMITS_MAX_ALT = 12.0
+
+
+def scenario_limits(run_dir):
+    """--slow and the --max-alt ceiling, with the bench's own settings: the
+    operator's config (Slow 1.0, MaxAlt 100) never reaches either, so the
+    flight scenario cannot tell a broken scale or a missing clamp."""
+    rep = Report("sitl_limits")
+    rep.phase("boot")
+    n = 3
+    p_joy, p_cmd, p_feed, p_ctl, p_stop = free_ports(5)
+    fleet = {
+        "lat0": LAT0, "lon0": LON0,
+        "drones": [{"n": 0.0, "e": e, "alt": 10.0} for e in (-15.0, 0.0, 15.0)],
+        "control_port": p_ctl,
+        "oracle": os.path.join(run_dir, "oracle_limits.json"),
+    }
+    fleet_path = write_fleet(run_dir, fleet)
+    feed = Feed(p_feed)
+    ctl = Proc("controller", [
+        sys.executable, SITL_RUN, "swarm_flocking", "--fleet", fleet_path,
+        "--stop-port", str(p_stop), "--max-s", "120", "--",
+        "--drones", str(n), "--drone-ips", "server", "--port", str(p_joy),
+        "--cmd-port", str(p_cmd), "--gui-port", str(p_feed),
+        "--log-dir", os.path.join(run_dir, "flight_logs"),
+        "--recording-dir", os.path.join(run_dir, "recordings"),
+        "--shapes-file", os.path.join(run_dir, "shapes.json"),
+        "--slow", str(LIMITS_SLOW), "--max-alt", str(LIMITS_MAX_ALT)],
+        os.path.join(run_dir, "controller.log"))
+    stub = StubCtl(p_ctl)
+    joy = Joystick(p_joy)
+    try:
+        if not rep.check(ctl.wait_for(r"--- Olfati-Saber Swarm Mode ---", 60),
+                         "controller never reached its control loop: %s"
+                         % " | ".join(ctl.tail(8))):
+            raise RuntimeError("no controller")
+        joy.enabled = True
+        time.sleep(0.8)
+        udp_send(p_cmd, json.dumps({"action": "start"}))
+        if not rep.check(wait_until(lambda: feed.meta().get("swarming"), 8.0),
+                         "swarming never started: %s"
+                         % feed.meta().get("start_refused")):
+            raise RuntimeError("not armed")
+        time.sleep(1.0)
+        stub.call("mark", name="full stick")
+        rep.phase("full stick, --slow %.1f, --max-alt %.0f"
+                  % (LIMITS_SLOW, LIMITS_MAX_ALT))
+        c0 = _centroid(stub.state())
+        joy.set(lx=1.0, az=1.0, lz=1.0)
+        time.sleep(7.0)
+        joy.set(lx=0.0, az=0.0, lz=0.0)
+        time.sleep(1.0)
+        s = stub.state()
+        c1 = _centroid(s)
+        p = stub.phase()
+        rep.check(c1[0] - c0[0] > 1.5, "full stick moved the swarm only "
+                  "%.1f m north" % (c1[0] - c0[0]))
+        _check_bounds(rep, p, LIMITS_MAX_ALT, LIMITS_SLOW)
+        top = max(v["alt"] for v in s.values())
+        rep.check(top > LIMITS_MAX_ALT - 1.0, "the climb never reached the "
+                  "ceiling (%.1f m), so the clamp went untested" % top)
+        udp_send(p_cmd, json.dumps({"action": "stop"}))
+        rep.check(wait_until(lambda: feed.meta().get("swarming") is False,
+                             3.0), "Stop did not stop swarming")
+    except Exception as e:
+        rep.fail("scenario aborted: %r" % (e,))
+    finally:
+        joy.close()
+        rep.phase("shutdown")
+        feed.close()
+        if ctl.alive():
+            stub.call("mark", name="shutdown")
+            code = stop_proc(ctl, p_stop)
+            rep.check(code == 0, "controller exit code %s" % code)
+        else:
+            rep.fail("controller died (exit %s)" % ctl.p.returncode)
+        ctl.kill()
+    rep.phase("post-run")
+    scan_errors(rep, ctl, "controller")
+    try:
+        with open(fleet["oracle"], encoding="utf-8") as f:
+            stats = json.load(f)
+        for err in stats.get("errors", [])[:5]:
+            rep.fail("fleet oracle: %s" % err["msg"])
+        check_rates(rep, stats, floor=3.0)
+    except (OSError, ValueError) as e:
+        rep.fail("no oracle file: %s" % e)
+    return rep.finish("--slow %.1f caps every command at %.2f m/s and "
+                      "--max-alt %.0f holds the climb"
+                      % (LIMITS_SLOW, 6.0 * LIMITS_SLOW, LIMITS_MAX_ALT))
 
 
 # ----------------------------------------------------- scenario: joystick
@@ -1069,7 +1536,8 @@ def scenario_joystick(run_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("scenario", choices=("flight", "rotation", "joystick"))
+    ap.add_argument("scenario", choices=("flight", "rotation", "limits",
+                                         "joystick"))
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--drones", type=int)
     a = ap.parse_args()
@@ -1078,6 +1546,8 @@ def main():
         return scenario_flight(a.run_dir, a.drones)
     if a.scenario == "rotation":
         return scenario_rotation(a.run_dir)
+    if a.scenario == "limits":
+        return scenario_limits(a.run_dir)
     return scenario_joystick(a.run_dir)
 
 

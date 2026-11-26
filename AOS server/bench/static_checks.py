@@ -581,12 +581,92 @@ def check_protocol(rep):
     link_fmt = re.search(r'LINK_STATUS_PREFIX \+ "((?:%d:?)+)"', js)
     rep.check(link_fmt and link_fmt.group(1).count("%d") >= 3,
               "the app's LINK: line no longer carries 3 values")
+    _check_app_vs_binding(rep, js, body)
     return ("%d Python command keywords handled by SwarmActivity; VS: %s "
-            "fields; AIRLINK keys, diag prefixes and topics agree"
-            % (len(py), n))
+            "fields, their order, the DJI binding and the lockout pinned; "
+            "AIRLINK keys, diag prefixes and topics agree" % (len(py), n))
+
+
+def _strip_java_comments(src):
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return re.sub(r"//[^\n]*", "", src)
+
+
+def _check_app_vs_binding(rep, js, body):
+    """How the app turns a VS: string into a DJI command. Nothing on the PC
+    side (the fake fleet parses VS: as the protocol says) can see a mistake
+    here, and every one of these has flown wrong before or would fly wrong
+    silently, so they are pinned. See CLAUDE.md, coordinate-frame gotcha."""
+    code = _strip_java_comments(body)
+    got = {v: int(i) for v, i in re.findall(
+        r"(\w+)\s*=\s*Double\.parseDouble\(\s*parts\[(\d)\]\s*\)", code)}
+    want = {"vsPitch": 0, "vsRoll": 1, "vsYaw": 2, "vsThrottle": 3,
+            "cmdGimbalPitch": 4, "cmdGimbalYaw": 5}
+    for var, idx in sorted(want.items(), key=lambda kv: kv[1]):
+        rep.check(got.get(var) == idx, "the app reads VS: field %d into %s, "
+                  "but into %r now (protocol: north:east:yaw-rate:altitude:"
+                  "gimbal-pitch:gimbal-yaw)" % (
+                      idx, var, [v for v, i in got.items() if i == idx]))
+    m = re.search(r"void startVsSendLoop\(\).*?\n    \}\n", js, re.S)
+    loop = _strip_java_comments(m.group(0)) if m else ""
+    rep.check(loop, "could not find SwarmActivity.startVsSendLoop")
+    for call, why in (
+            ("setRollPitchCoordinateSystem(FlightCoordinateSystem.GROUND)",
+             "pitch/roll are world N/E, never body axes"),
+            ("setRollPitchControlMode(RollPitchControlMode.VELOCITY)",
+             "pitch/roll are velocities"),
+            ("setYawControlMode(YawControlMode.ANGULAR_VELOCITY)",
+             "yaw is a RATE (the PC runs heading-hold)"),
+            ("setVerticalControlMode(VerticalControlMode.POSITION)",
+             "throttle is an absolute altitude"),
+            ("setPitch(vsRoll)", "DJI pitch drives EAST on this airframe: it "
+             "must get the protocol's east field (2026-07-05 axis swap)"),
+            ("setRoll(vsPitch)", "DJI roll drives NORTH: it must get the "
+             "protocol's north field (2026-07-05 axis swap)"),
+            ("setYaw(vsYaw)", "yaw rate"),
+            ("setVerticalThrottle(vsThrottle)", "altitude")):
+        rep.check(re.search(r"param\.\s*" + re.escape(call).replace(
+            r"\(", r"\(\s*").replace(r"\)", r"\s*\)"), loop),
+            "startVsSendLoop no longer calls param.%s (%s)" % (call, why))
+    m = re.search(r"if\s*\(\s*pcLockout\s*&&\s*\((.*?)\)\s*\)\s*\{", code,
+                  re.S)
+    cond = m.group(1) if m else ""
+    rep.check(cond, "could not find the RC lockout gate in onCommandReceived")
+    for cmd in ("VS:", "ENABLE_VS", "TAKEOFF", "LAND"):
+        rep.check('"%s"' % cmd in cond, "the RC's Disable VS lockout no "
+                  "longer drops %s from the PC" % cmd)
+    rep.check('"DISABLE_VS"' not in cond, "the RC lockout drops DISABLE_VS: "
+              "GUI Stop and the failsafes could not disarm a latched drone")
 
 
 # ---------------------------------------------------------------- gui
+
+# What each safety-relevant GUI button must post. The bench's simulated
+# flight drives the HTTP routes directly, so a button wired to the wrong
+# action would otherwise pass every check.
+GUI_BUTTONS = {
+    "btn-start": ("start", True),          # (action, carries shapes_sha)
+    "btn-stop": ("stop", False),
+    "btn-rotcheck": ("rotation_check", False),
+}
+
+
+def _check_gui_buttons(rep, html):
+    for bid, (action, sha) in sorted(GUI_BUTTONS.items()):
+        m = re.search(r"getElementById\(\s*['\"]%s['\"]\s*\)\s*\."
+                      r"addEventListener\(\s*['\"]click['\"]" % re.escape(bid),
+                      html)
+        if not rep.check(m, "gui/index.html: no click handler on #%s" % bid):
+            continue
+        nxt = html.find("getElementById(", m.end())
+        handler = html[m.end():nxt if nxt > 0 else m.end() + 800]
+        acts = re.findall(r"action:\s*['\"](\w+)['\"]", handler)
+        rep.check(acts == [action], "gui/index.html: #%s posts %s, expected "
+                  "only %r" % (bid, acts, action))
+        if sha:
+            rep.check("shapes_sha" in handler, "gui/index.html: #%s no "
+                      "longer sends the rendered map's shapes_sha" % bid)
+
 
 def check_gui(rep):
     html = read(os.path.join(AOS, "gui", "index.html"))
@@ -631,6 +711,7 @@ def check_gui(rep):
     for expr in re.findall(r"action:\s*([^,}\n]+)", html):
         page_actions |= set(re.findall(r"['\"](\w+)['\"]", expr))
     rep.check(page_actions, "found no actions in gui/index.html")
+    _check_gui_buttons(rep, html)
     for a in sorted(page_actions - gui_actions):
         rep.fail("the GUI page posts action %r, which swarm_gui.py rejects "
                  "(400)" % a)
@@ -655,7 +736,8 @@ def check_gui(rep):
     for a in sorted(forwarded - flock_actions):
         rep.fail("swarm_gui.py forwards %r, which swarm_flocking.py's "
                  "command_listener ignores" % a)
-    return ("%s%d page actions, %d routes, %d forwarded actions all handled"
+    return ("%s%d page actions, %d routes, %d forwarded actions all "
+            "handled; Start/Stop/Rotation buttons post the right action"
             % (js_note, len(page_actions), len(routes), len(forwarded)))
 
 
