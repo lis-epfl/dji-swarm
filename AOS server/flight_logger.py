@@ -90,6 +90,8 @@ _SWARM_COLS = [
     'resp_rot_deg', 'resp_gain',
     'link_sq', 'link_down', 'link_up',
     'plane_on', 'plane_az', 'plane_off', 'v_up', 'alt_cmd',
+    # Appended at the end so the existing columns keep their positions.
+    'v_n_stick', 'v_e_stick',
 ]
 
 # Stream name -> (filename, column list).
@@ -229,7 +231,8 @@ class FlightLogger:
                         resp_rot_deg=None, resp_gain=None,
                         link_sq=None, link_down=None, link_up=None,
                         plane_on=0, plane_az=None, plane_off=None,
-                        v_up=None, alt_cmd=None):
+                        v_up=None, alt_cmd=None,
+                        v_n_stick=None, v_e_stick=None):
         """Log the Olfati-Saber decomposition for one drone (swarm mode only).
         v_n_obs/v_e_obs is the virtual-obstacle + geofence repulsion term
         (optional, defaults 0 so callers without obstacles stay unchanged).
@@ -244,7 +247,11 @@ class FlightLogger:
         velocity that drove its altitude setpoint (blank in horizontal mode).
         alt_cmd is the altitude actually commanded (the shared target in
         horizontal mode, this drone's own setpoint on a wall) — the thing to
-        diff against telemetry alt when tuning plane_gain."""
+        diff against telemetry alt when tuning plane_gain.
+        v_n_stick/v_e_stick is this drone's share of the stick after the
+        obstacle and neighbour shields (v_*_des is the raw shared stick), so
+        v_*_total = v_*_stick + v_*_corr + v_*_obs before the clamp and
+        --slow; blank in logs written before the shields existed."""
         self._enqueue('swarm', {
             'drone_id': drone_id,
             'v_n_des': v_n_des,
@@ -267,6 +274,8 @@ class FlightLogger:
             'plane_off': plane_off,
             'v_up': v_up,
             'alt_cmd': alt_cmd,
+            'v_n_stick': v_n_stick,
+            'v_e_stick': v_e_stick,
         })
 
     # ------------------------------------------------------------------ #

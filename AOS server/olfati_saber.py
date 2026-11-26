@@ -180,6 +180,358 @@ def closest_point_on_polygon(n, e, poly_ne):
     return best[0], best[1], best_d
 
 
+# ---------- avoidance ellipses (the Unity sim's S10 Ellipse Avoidance) ----------
+# Ported from vr_swarm_simulation: ObstacleFootprint.cs (MveeAxis, EllipseFit,
+# ClosestOnEllipse) and its Python mirror Bench/swarm_replica.py (mvee_axis,
+# ellipse_fit, ell_closest, ell_frame). See docs/studies/S10_ellipse_avoidance.md
+# there.
+#
+# Why: a flat face has no sideways component. A drone flown square at one
+# gets its stick shielded away and its repulsion straight back, and nothing
+# turns it, so it stalls (and the formation behind it with it). Avoiding the
+# footprint as the smallest ellipse round it, aspect capped, curves every
+# face: off the axis the normal tilts, the shield leaves the tangential part
+# of the stick, and the drone slides round. The ellipse always CONTAINS the
+# footprint (conservative, like the bbox contract), at the price of standing
+# off some walls farther than the footprint itself would.
+
+ELLIPSE_MIN_ASPECT = 1.02       # below it the shape is the enclosing circle exactly
+ELLIPSE_ITERATIONS = 5          # ClosestOnEllipse steps: ~1e-6 m to aspect 3.6
+
+
+def convex_hull(points):
+    """Counter-clockwise convex hull of [(x, y), ...] (Andrew's monotone
+    chain); collinear points dropped."""
+    pts = sorted(set((float(p[0]), float(p[1])) for p in points))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def enclosing_circle(points):
+    """(cx, cy, r): the smallest circle containing every point. Welzl's
+    algorithm, iterative, on a fixed shuffle, so it is deterministic. The
+    sim's brute force returns the same circle (it is unique); this one is
+    linear rather than quartic in the vertex count, which matters for a
+    256-vertex footprint."""
+    import random
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    if not pts:
+        return 0.0, 0.0, 0.0
+    random.Random(0x5EED).shuffle(pts)
+
+    def inside(c, p):
+        return math.hypot(p[0] - c[0], p[1] - c[1]) <= c[2] * (1 + 1e-12) + 1e-9
+
+    def two(p, q):
+        cx, cy = (p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0
+        return cx, cy, math.hypot(p[0] - cx, p[1] - cy)
+
+    def three(p, q, r):
+        bx, by = q[0] - p[0], q[1] - p[1]
+        cx, cy = r[0] - p[0], r[1] - p[1]
+        d = 2.0 * (bx * cy - by * cx)
+        if abs(d) < 1e-12:       # collinear: the farthest pair's circle
+            return max((two(p, q), two(p, r), two(q, r)), key=lambda c: c[2])
+        b2, c2 = bx * bx + by * by, cx * cx + cy * cy
+        ux = (cy * b2 - by * c2) / d
+        uy = (bx * c2 - cx * b2) / d
+        return p[0] + ux, p[1] + uy, math.hypot(ux, uy)
+
+    c = (pts[0][0], pts[0][1], 0.0)
+    for i in range(1, len(pts)):
+        p = pts[i]
+        if inside(c, p):
+            continue
+        c = (p[0], p[1], 0.0)
+        for j in range(i):
+            q = pts[j]
+            if inside(c, q):
+                continue
+            c = two(p, q)
+            for k in range(j):
+                if not inside(c, pts[k]):
+                    c = three(p, q, pts[k])
+    return c
+
+
+def mvee_axis(points, tol=1e-7, iters=4000):
+    """((ax, ay), aspect >= 1): the major axis and aspect of the minimum-area
+    ellipse containing the points (a footprint's hull). Khachiyan's algorithm
+    with Todd and Yildirim's away steps, the 3x3 inverse by cofactors: the
+    same arithmetic in the same order as the sim's MveeAxis / mvee_axis. Only
+    the axis and aspect are used (ellipse_fit makes the ellipse), so the
+    tolerance never decides whether the ellipse encloses the footprint."""
+    xs = [float(q[0]) for q in points]
+    zs = [float(q[1]) for q in points]
+    k = len(xs)
+    if k < 3:
+        return (1.0, 0.0), 1.0
+    u = [1.0 / k] * k
+    for _ in range(iters):
+        sxx = sxz = sx = szz = sz = s1 = 0.0
+        for i in range(k):
+            w, x, z = u[i], xs[i], zs[i]
+            sxx += w * x * x
+            sxz += w * x * z
+            sx += w * x
+            szz += w * z * z
+            sz += w * z
+            s1 += w
+        c00 = szz * s1 - sz * sz
+        c01 = sz * sx - sxz * s1
+        c02 = sxz * sz - szz * sx
+        c11 = sxx * s1 - sx * sx
+        c12 = sxz * sx - sxx * sz
+        c22 = sxx * szz - sxz * sxz
+        det = sxx * c00 + sxz * c01 + sx * c02
+        if abs(det) < 1e-300:
+            break
+        M = [(c00 * x * x + c11 * z * z + c22
+              + 2.0 * (c01 * x * z + c02 * x + c12 * z)) / det
+             for x, z in zip(xs, zs)]
+        j = 0
+        for i in range(1, k):
+            if M[i] > M[j]:
+                j = i
+        a_ = -1
+        for i in range(k):
+            if u[i] > 1e-12 and (a_ < 0 or M[i] < M[a_]):
+                a_ = i
+        up = (M[j] - 3.0) / 3.0
+        down = (3.0 - M[a_]) / 3.0
+        if max(up, down) < tol:
+            break
+        if up >= down:
+            s = (M[j] - 3.0) / (3.0 * (M[j] - 1.0))
+            u = [(1.0 - s) * w for w in u]
+            u[j] += s
+        else:
+            if M[a_] <= 1.0 or u[a_] >= 1.0:
+                break
+            s = min((3.0 - M[a_]) / (3.0 * (M[a_] - 1.0)),
+                    u[a_] / (1.0 - u[a_]))
+            u = [(1.0 + s) * w for w in u]
+            u[a_] -= s
+    cx = sum(w * x for w, x in zip(u, xs))
+    cz = sum(w * z for w, z in zip(u, zs))
+    A = sum(w * (x - cx) * (x - cx) for w, x in zip(u, xs))
+    B = sum(w * (x - cx) * (z - cz) for w, x, z in zip(u, xs, zs))
+    D = sum(w * (z - cz) * (z - cz) for w, z in zip(u, zs))
+    half = 0.5 * (A - D)
+    r = math.sqrt(half * half + B * B)
+    lmax, lmin = 0.5 * (A + D) + r, 0.5 * (A + D) - r
+    if lmin <= 0.0 or r <= 1e-12 * max(A + D, 1e-300):
+        return (1.0, 0.0), 1.0
+    vx, vz = (half + r, B) if half >= 0.0 else (B, r - half)
+    n = math.hypot(vx, vz)
+    vx, vz = vx / n, vz / n
+    if vx < 0.0 or (vx == 0.0 and vz < 0.0):
+        vx, vz = -vx, -vz
+    return (vx, vz), math.sqrt(lmax / lmin)
+
+
+def ellipse_fit(points, cap):
+    """(cx, cy, ax, ay, a, b): the ellipse a footprint is avoided as under
+    aspect cap `cap` (sim EllipseFit). Squash the hull along the MVEE axis by
+    k = min(cap, aspect), take the smallest circle round the squashed hull and
+    stretch it back: an ellipse of aspect k that contains the footprint
+    exactly, the minimum-area one while the footprint's own aspect is within
+    the cap. Below ELLIPSE_MIN_ASPECT it is the enclosing circle itself
+    (a == b, axis (1, 0)). Worked relative to the circle's centre."""
+    hull = convex_hull(points)
+    ccx, ccy, cr = enclosing_circle(hull)
+    if len(hull) < 3:
+        return ccx, ccy, 1.0, 0.0, cr, cr
+    rel = [(p[0] - ccx, p[1] - ccy) for p in hull]
+    (ex, ey), aspect = mvee_axis(rel)
+    k = min(float(cap), aspect)
+    if k < ELLIPSE_MIN_ASPECT:
+        return ccx, ccy, 1.0, 0.0, cr, cr
+    sq = [((dx * ex + dy * ey) / k, -dx * ey + dy * ex) for dx, dy in rel]
+    sx, sy, r = enclosing_circle(sq)
+    sx *= k
+    return (ccx + sx * ex - sy * ey, ccy + sx * ey + sy * ex, ex, ey, k * r, r)
+
+
+def ellipse_closest(X, Y, a, b, iters=ELLIPSE_ITERATIONS):
+    """(tx, ty), tx² + ty² = 1: the closest point (a·tx, b·ty) of the ellipse
+    x²/a² + y²/b² = 1 to (X, Y) >= 0, inside or out. Fixed trig-free steps
+    along the osculating circle (sim ClosestOnEllipse / ell_closest)."""
+    tx = ty = 0.7071067811865476
+    for _ in range(iters):
+        ex = (a * a - b * b) * tx ** 3 / a
+        ey = (b * b - a * a) * ty ** 3 / b
+        rx, ry = a * tx - ex, b * ty - ey
+        qx, qy = X - ex, Y - ey
+        r = math.hypot(rx, ry)
+        q = max(math.hypot(qx, qy), 1e-12)
+        tx = min(max((qx * r / q + ex) / a, 0.0), 1.0)
+        ty = min(max((qy * r / q + ey) / b, 0.0), 1.0)
+        t = max(math.hypot(tx, ty), 1e-12)
+        tx, ty = tx / t, ty / t
+    return tx, ty
+
+
+def ellipse_frame(pos, ell):
+    """The β-agent frame of ellipse `ell` = (cn, ce, an, ae, a, b) in local
+    N/E metres, seen from `pos`: (out_n, out_e, dist_m, inside), or None on
+    the centre. Outside, `out` is the normal at the closest point and dist
+    the distance to it; inside, `out` is the gradient at the drone itself
+    (continuous with the outside at the surface, and no closest point to flip
+    between the two sides of the major axis) and dist 0 (sim MakeEllipseFrame
+    / ell_frame)."""
+    cn, ce, an, ae, a, b = ell
+    dn, de = pos[0] - cn, pos[1] - ce
+    x = dn * an + de * ae
+    y = -dn * ae + de * an
+    if math.hypot(x, y) < 1e-4:
+        return None
+    X, Y = abs(x), abs(y)
+    inside = (x / a) ** 2 + (y / b) ** 2 < 1.0
+    if inside:
+        gx, gy, dist = X / (a * a), Y / (b * b), 0.0
+    else:
+        tx, ty = ellipse_closest(X, Y, a, b)
+        gx, gy = tx / a, ty / b
+        dist = math.hypot(X - a * tx, Y - b * ty)
+    g = max(math.hypot(gx, gy), 1e-300)
+    nx = (-1.0 if x < 0 else 1.0) * gx / g
+    ny = (-1.0 if y < 0 else 1.0) * gy / g
+    return (nx * an - ny * ae, nx * ae + ny * an, dist, inside)
+
+
+def point_in_ellipse(pos, ell):
+    cn, ce, an, ae, a, b = ell
+    dn, de = pos[0] - cn, pos[1] - ce
+    x = dn * an + de * ae
+    y = -dn * ae + de * an
+    return (x / a) ** 2 + (y / b) ** 2 <= 1.0
+
+
+# Which obstacles get one. The sim's buildings are convex prisms; ours are
+# often merged, strongly concave blocks, whose ellipse would swallow their
+# courtyards and the streets between their arms (on the EPFL auto map at cap
+# 1.5: median 22 m, worst 76 m past the walls, 45 of 55 covering part of a
+# neighbour). So an obstacle is avoided as its ellipse ONLY when that ellipse
+# stays within `max_excess_m` of the footprint everywhere; otherwise as the
+# footprint itself. The default equals d_obs: an ellipse never claims more
+# air past a wall than the wall's own repulsion already reaches. That keeps
+# compact buildings, pillars and small drawn rectangles (where a flat face
+# stalls a formation that could have flowed round) and leaves long walls and
+# blocks flat (where stopping square-on is the right answer anyway).
+DEFAULT_ELLIPSE_CAP = 1.5           # the sim's ellipseMaxAspect
+DEFAULT_ELLIPSE_MAX_EXCESS_M = 5.0  # 0 = no ellipses at all
+_ELLIPSE_SAMPLES = 120
+_ELLIPSE_CACHE = {}
+_ELLIPSE_CACHE_MAX = 4096
+_MISS = object()
+
+
+def obstacle_ring_ne(ob, lat_ref, lon_ref):
+    """An obstacle's footprint ring in local N/E metres: its polygon, or its
+    rectangle's four corners."""
+    if ob.get("kind") == "poly" and ob.get("vertices"):
+        return polygon_to_ne(ob["vertices"], lat_ref, lon_ref)
+    n0, n1, e0, e1 = rect_to_ne(ob, lat_ref, lon_ref)
+    return [(n0, e0), (n0, e1), (n1, e1), (n1, e0)]
+
+
+def ellipse_key(ob):
+    """Identity of an obstacle's GEOMETRY (ids are never reused, but this
+    also changes if a record's shape does)."""
+    verts = ob.get("vertices") if ob.get("kind") == "poly" else None
+    return (ob.get("id"), ob.get("kind"), ob.get("lat_min"), ob.get("lat_max"),
+            ob.get("lon_min"), ob.get("lon_max"),
+            tuple(tuple(v) for v in verts) if verts else None)
+
+
+def avoidance_ellipse(ob, cap=DEFAULT_ELLIPSE_CAP,
+                      max_excess_m=DEFAULT_ELLIPSE_MAX_EXCESS_M):
+    """The ellipse obstacle `ob` is avoided as, or None to avoid its
+    footprint: {"lat", "lon" (centre), "an", "ae" (major axis, unit N/E),
+    "a", "b" (semi-axes, m), "excess_m" (the farthest it stands off the
+    footprint)}. Cached by geometry and settings: a fit costs up to ~30 ms
+    (EPFL's 55 auto-map obstacles: 0.24 s in all), a cached one ~10 µs, so
+    callers warm the cache when shapes load, off the control loop."""
+    if max_excess_m <= 0 or cap < 1.0:
+        return None
+    key = (ellipse_key(ob), float(cap), float(max_excess_m))
+    # One .get, not "in" then [...]: another thread may clear() in between.
+    hit = _ELLIPSE_CACHE.get(key, _MISS)
+    if hit is not _MISS:
+        return hit
+    lat0 = (ob["lat_min"] + ob["lat_max"]) / 2.0
+    lon0 = (ob["lon_min"] + ob["lon_max"]) / 2.0
+    ring = obstacle_ring_ne(ob, lat0, lon0)
+    result = None
+    if len(ring) >= 3:
+        cn, ce, an, ae, a, b = ellipse_fit(ring, cap)
+        excess = 0.0
+        for k in range(_ELLIPSE_SAMPLES):
+            t = 2.0 * math.pi * k / _ELLIPSE_SAMPLES
+            x, y = a * math.cos(t), b * math.sin(t)
+            excess = max(excess, closest_point_on_polygon(
+                cn + x * an - y * ae, ce + x * ae + y * an, ring)[2])
+            if excess > max_excess_m:
+                break
+        if excess <= max_excess_m:
+            cos0 = math.cos(math.radians(lat0))
+            result = {"lat": lat0 + cn / EARTH_M_PER_DEG,
+                      "lon": lon0 + ce / (EARTH_M_PER_DEG * cos0),
+                      "an": an, "ae": ae, "a": a, "b": b,
+                      "excess_m": round(excess, 2)}
+    if len(_ELLIPSE_CACHE) >= _ELLIPSE_CACHE_MAX:
+        _ELLIPSE_CACHE.clear()
+    _ELLIPSE_CACHE[key] = result
+    return result
+
+
+def avoidance_ellipses(obstacles, cap=DEFAULT_ELLIPSE_CAP,
+                       max_excess_m=DEFAULT_ELLIPSE_MAX_EXCESS_M):
+    """{ellipse_key(ob): ellipse} for every obstacle that gets one."""
+    out = {}
+    for ob in obstacles or ():
+        e = avoidance_ellipse(ob, cap, max_excess_m)
+        if e is not None:
+            out[ellipse_key(ob)] = e
+    return out
+
+
+def ellipse_to_ne(ell, lat_ref, lon_ref):
+    """An avoidance_ellipse() in the per-tick local frame: (cn, ce, an, ae,
+    a, b) for ellipse_frame()."""
+    cn, ce = gps_to_local(ell["lat"], ell["lon"], lat_ref, lon_ref)
+    return (cn, ce, ell["an"], ell["ae"], ell["a"], ell["b"])
+
+
+def ellipse_ring_latlon(ell, n=64):
+    """[[lat, lon], ...] round an avoidance_ellipse(), for drawing it."""
+    cos0 = math.cos(math.radians(ell["lat"]))
+    pts = []
+    for k in range(n):
+        t = 2.0 * math.pi * k / n
+        x, y = ell["a"] * math.cos(t), ell["b"] * math.sin(t)
+        dn = x * ell["an"] - y * ell["ae"]
+        de = x * ell["ae"] + y * ell["an"]
+        pts.append([ell["lat"] + dn / EARTH_M_PER_DEG,
+                    ell["lon"] + de / (EARTH_M_PER_DEG * cos0)])
+    return pts
+
+
 # ---------- cohesion + velocity consensus (mirrors OlfatiSaber.cs) ----------
 
 class OlfatiSaber:
@@ -341,8 +693,17 @@ class ObstacleAvoidance:
     """
 
     def __init__(self, d_obs_m=5.0, r0_obs_m=6.0, c_obs=4.3,
-                 c_vm=0.0, delta=0.1, scale=10.0):
+                 c_vm=0.0, delta=0.1, scale=10.0, d_shield_m=0.0,
+                 ellipse_cap=DEFAULT_ELLIPSE_CAP, ellipse_max_excess_m=0.0):
         self.scale    = scale
+        # Command-shield range, PHYSICAL metres (0 = off): see shield_frames.
+        # Not scaled: it is a braking distance, not a kernel width.
+        self.d_shield_m = d_shield_m
+        # Which obstacles are avoided as their ellipse (avoidance_ellipse);
+        # the CALLER partitions by it. Kept here so the controller has one
+        # source for the settings. max_excess 0 = footprints only.
+        self.ellipse_cap = ellipse_cap
+        self.ellipse_max_excess_m = ellipse_max_excess_m
         self.d_obs    = d_obs_m / scale     # kernel cutoff, scaled units
         self.r0_obs   = r0_obs_m / scale    # detection radius, scaled units
         self.c_obs    = c_obs
@@ -462,6 +823,31 @@ class ObstacleAvoidance:
         cn, ce, _ = closest_point_on_polygon(n, e, poly_ne)
         return self.beta_force(pos_ne, vel_ne, (cn, ce), inside=inside)
 
+    def ell_force(self, pos_ne, vel_ne, ell_ne):
+        """Repulsion from one avoidance ellipse (cn, ce, an, ae, a, b): the
+        rect_force semantic on the ellipse's frame (ellipse_frame), so the
+        push is along the CURVED normal and a drone approaching off the axis
+        is turned round instead of stalled. Inside, it is the full ejection
+        along the gradient. The velocity term uses the normal too (inert at
+        the fleet's c_vm = 0)."""
+        cn, ce, an, ae, a, b = ell_ne
+        r0_m = self.r0_obs * self.scale
+        if (abs(pos_ne[0] - cn) > a + r0_m or abs(pos_ne[1] - ce) > a + r0_m):
+            return 0.0, 0.0
+        fr = ellipse_frame(pos_ne, ell_ne)
+        if fr is None:
+            return 0.0, 0.0
+        on, oe, dist, inside = fr
+        # beta_force wants the closest boundary point; on the ellipse that is
+        # dist along -out from the drone (inside: any point along +out, it
+        # only uses the direction).
+        if inside:
+            return self.beta_force(pos_ne, vel_ne,
+                                   (pos_ne[0] + on, pos_ne[1] + oe),
+                                   inside=True)
+        return self.beta_force(pos_ne, vel_ne,
+                               (pos_ne[0] - on * dist, pos_ne[1] - oe * dist))
+
     def fence_force(self, pos_ne, vel_ne, poly_ne):
         """Soft inward repulsion from the geofence edges, ONLY while inside
         the polygon. The closest boundary point acts as the β-agent: u points
@@ -477,7 +863,7 @@ class ObstacleAvoidance:
         return self.beta_force(pos_ne, vel_ne, (cn, ce), inside=False)
 
     def GetObstacleForce(self, pos_ne, vel_ne, rects_ne, fence_ne=None,
-                         polys_ne=None):
+                         polys_ne=None, ells_ne=None):
         """Total obstacle + geofence force for one drone (C# GetObstacleForce;
         the Unity version finds obstacles via Physics.OverlapSphere — here the
         rects/polys/fence come in as explicit geometry).
@@ -491,6 +877,9 @@ class ObstacleAvoidance:
                       A polygon obstacle must appear here XOR in rects_ne —
                       it carries a bbox for old readers, and feeding both to
                       one call would count its repulsion twice.
+            ells_ne:  iterable of avoidance ellipses (ellipse_to_ne), or
+                      None. An obstacle avoided as its ellipse must appear
+                      ONLY here, not also as its rect or polygon.
 
         Returns (fn, fe) world N/E m/s to be added to the drone's command
         (before the caller's magnitude clamp)."""
@@ -504,6 +893,10 @@ class ObstacleAvoidance:
             fn, fe = self.poly_force(pos_ne, vel_ne, poly)
             total_n += fn
             total_e += fe
+        for ell in (ells_ne or ()):
+            fn, fe = self.ell_force(pos_ne, vel_ne, ell)
+            total_n += fn
+            total_e += fe
         if fence_ne:
             fn, fe = self.fence_force(pos_ne, vel_ne, fence_ne)
             total_n += fn
@@ -512,6 +905,170 @@ class ObstacleAvoidance:
 
     # Back-compat alias (pre-C#-naming callers)
     compute = GetObstacleForce
+
+    def shield_frames(self, pos_ne, rects_ne, fence_ne=None, polys_ne=None,
+                      d_shield_m=None, ells_ne=None):
+        """The command shield's frames for one drone: [(w, out_n, out_e)],
+        one per obstacle / fence within `d_shield_m` PHYSICAL metres.
+
+        `out` is the unit direction AWAY from the obstacle (closest boundary
+        point -> drone; for the geofence, boundary -> drone, i.e. inward), and
+        `w` = rho_h(dist / d_shield) — 1 at the surface, 0 at d_shield, the
+        sim's GetBetaBump (unsquared). A drone INSIDE an obstacle gets w = 1
+        with `out` pointing to the nearest edge: the way out. A drone OUTSIDE
+        the geofence gets nothing: it is breached and the caller has already
+        disabled it. `d_shield_m` defaults to the instance's; <= 0 means the
+        shield is off.
+
+        Pass the result to remove_inward(). Mirrors the frames the sim's
+        GetObstacleForce keeps for ProjectCommandVelocity (vr_swarm_simulation
+        OlfatiSaber.cs, swarm_replica.remove_inward)."""
+        if d_shield_m is None:
+            d_shield_m = self.d_shield_m
+        if d_shield_m <= 0.0:
+            return []
+        n, e = pos_ne
+        frames = []
+
+        def add(closest, inside):
+            dn = n - closest[0]
+            de = e - closest[1]
+            dist = math.hypot(dn, de)
+            if dist < 1e-9:
+                return          # on the boundary: no defined direction
+            if inside:
+                # Inside an obstacle: "away" is toward the nearest edge.
+                frames.append((1.0, -dn / dist, -de / dist))
+                return
+            if dist >= d_shield_m:
+                return
+            frames.append((beta_bump(dist, d_shield_m, self.delta),
+                           dn / dist, de / dist))
+
+        for rect in rects_ne:
+            cn, ce, inside = closest_point_on_rect(n, e, rect)
+            add((cn, ce), inside)
+        for poly in (polys_ne or ()):
+            if len(poly) < 3:
+                continue
+            # Same bbox reject as poly_force, at the shield's range.
+            if (n < min(v[0] for v in poly) - d_shield_m
+                    or n > max(v[0] for v in poly) + d_shield_m
+                    or e < min(v[1] for v in poly) - d_shield_m
+                    or e > max(v[1] for v in poly) + d_shield_m):
+                continue
+            inside = point_in_polygon(n, e, poly)
+            cn, ce, _ = closest_point_on_polygon(n, e, poly)
+            add((cn, ce), inside)
+        for ell in (ells_ne or ()):
+            if (abs(n - ell[0]) > ell[4] + d_shield_m
+                    or abs(e - ell[1]) > ell[4] + d_shield_m):
+                continue
+            fr = ellipse_frame(pos_ne, ell)
+            if fr is None:
+                continue
+            on, oe, dist, inside = fr
+            if inside:
+                frames.append((1.0, on, oe))
+            elif dist < d_shield_m:
+                # The CURVED normal: off the axis it tilts, so the shield
+                # leaves the drone the tangential part of the stick.
+                frames.append((beta_bump(dist, d_shield_m, self.delta),
+                               on, oe))
+        if fence_ne and len(fence_ne) >= 3 and point_in_polygon(n, e, fence_ne):
+            cn, ce, _ = closest_point_on_polygon(n, e, fence_ne)
+            add((cn, ce), False)    # boundary -> drone points inward
+        return frames
+
+
+# ---------- command shields (the pilot's stick only) ----------
+# Ported from the Unity sim (vr_swarm_simulation OlfatiSaber.cs
+# ProjectCommandVelocity / ShieldFromNeighbours; Python mirror
+# Assets/Scripts/swarm/Bench/swarm_replica.py remove_inward / neighbour_shield).
+#
+# Why: the stick is a shared feed-forward that every drone receives in full.
+# Pushed at a wall, only the front drones feel the β repulsion, and even they
+# only stop where repulsion == stick, i.e. deep in the repulsion zone. The
+# drones behind feel nothing and close on the stopped front row at full stick
+# until the min-separation failsafe stops the swarm (TODO.md, "Tune obstacle
+# avoidance"; reproduced by the bench's 6-drone obstacle push). The shields act
+# on the STICK ONLY — never on cohesion or the obstacle force — and only ever
+# REMOVE part of it: never reverse, never lengthen. So the operator can always
+# fly along or away from an obstacle and away from a neighbour; only flying
+# into one is held back.
+
+def beta_bump(x, d, delta=0.1):
+    """rho_h(x / d): 1 below delta·d, a cosine fade to 0 at d. Unsquared — the
+    sim's GetBetaBump, not GetNeighbourWeight. d <= 0 -> 0 everywhere."""
+    if d <= 0.0:
+        return 0.0
+    r = x / d
+    if r < delta:
+        return 1.0
+    if r >= 1.0:
+        return 0.0
+    return 0.5 * (1.0 + math.cos(math.pi * (r - delta) / (1.0 - delta)))
+
+
+def remove_inward(v_n, v_e, frames):
+    """Fade out the part of (v_n, v_e) heading into each shield frame, frame
+    by frame in order (sim RemoveInwardComponent). Tangential and outward
+    parts are untouched. Returns (v_n, v_e)."""
+    for w, on, oe in frames:
+        inward = -(v_n * on + v_e * oe)
+        if inward > 0.0:
+            v_n += w * inward * on
+            v_e += w * inward * oe
+    return v_n, v_e
+
+
+def neighbour_shield(v_n, v_e, self_pos, neighbours, decel, gap_m,
+                     frames=()):
+    """Hold back the part of a drone's stick command that closes on a
+    neighbour faster than it could brake before `gap_m` (sim
+    ShieldFromNeighbours).
+
+    Per neighbour (pos_ne, vel_ne), the command's component toward it may not
+    exceed the neighbour's own velocity along that line plus
+    sqrt(2·decel·(d − gap)); the excess is removed, never below zero. A pair
+    flying together at the same speed is untouched. The total change is then
+    projected out of the obstacle frames (so cutting the part toward a
+    neighbour that stands farther from a wall cannot hand back stick the
+    command shield removed), and the result is held to the command's length.
+
+    Units are physical: metres, m/s, m/s². decel <= 0 or gap_m <= 0 = off.
+    `vel_ne` is whatever velocity the caller trusts for the neighbour; the
+    controller passes the neighbour's last SENT command, which it knows
+    exactly, rather than telemetry vx/vy (fresh at only ~1-2 Hz)."""
+    if decel <= 0.0 or gap_m <= 0.0:
+        return v_n, v_e
+    c_n, c_e = v_n, v_e
+    sn, se = self_pos
+    for (pn, pe), (vn, ve) in neighbours:
+        dn = pn - sn
+        de = pe - se
+        d = math.hypot(dn, de)
+        if d < 1e-4:
+            continue
+        un = dn / d
+        ue = de / d
+        toward = v_n * un + v_e * ue
+        if toward <= 0.0:
+            continue
+        allowed = (vn * un + ve * ue) + math.sqrt(
+            2.0 * decel * max(d - gap_m, 0.0))
+        removed = min(toward - allowed, toward)
+        if removed > 0.0:
+            v_n -= removed * un
+            v_e -= removed * ue
+    dn_, de_ = remove_inward(v_n - c_n, v_e - c_e, frames)
+    r_n, r_e = c_n + dn_, c_e + de_
+    before = math.hypot(c_n, c_e)
+    after = math.hypot(r_n, r_e)
+    if after > before and after > 1e-12:
+        r_n *= before / after
+        r_e *= before / after
+    return r_n, r_e
 
 
 # ---------- shape validation + shapes.json persistence ----------
@@ -1462,6 +2019,155 @@ def _selftest():
         worst = max(worst, abs(f_all[0] - f_near[0]), abs(f_all[1] - f_near[1]))
     check("obstacles_near: forces identical with/without the filter",
           worst == 0.0, worst)
+
+    # ---- stick shields ------------------------------------------------
+    avs = ObstacleAvoidance(d_shield_m=10.0)
+    wall = (20.0, 30.0, -50.0, 50.0)            # rect north of the origin
+    near_ = lambda a, b: abs(a - b) < 1e-9      # noqa: E731
+    fr = avs.shield_frames((15.0, 0.0), [wall])
+    check("shield: one frame for a wall 5 m ahead, pointing away",
+          len(fr) == 1 and near_(fr[0][1], -1.0) and 0 < fr[0][0] < 1, fr)
+    vn, ve = remove_inward(3.0, 2.0, fr)
+    check("shield: inward stick reduced, tangential untouched",
+          0.0 <= vn < 3.0 and near_(ve, 2.0), (vn, ve))
+    vn, ve = remove_inward(-3.0, 0.0, fr)
+    check("shield: stick AWAY from the wall untouched",
+          near_(vn, -3.0) and near_(ve, 0.0), (vn, ve))
+    vn, ve = remove_inward(3.0, 0.0, avs.shield_frames((19.5, 0.0), [wall]))
+    check("shield: inward stick fully removed at the surface",
+          abs(vn) < 1e-9, vn)
+    check("shield: nothing beyond d_shield",
+          avs.shield_frames((9.0, 0.0), [wall]) == [])
+    check("shield: off at d_shield 0",
+          ObstacleAvoidance().shield_frames((19.5, 0.0), [wall]) == [])
+    # Inside the rect, 2 m from its south edge: the way out is south.
+    fr = avs.shield_frames((22.0, 0.0), [wall])
+    check("shield: inside an obstacle, stick deeper in is removed",
+          len(fr) == 1 and fr[0][0] == 1.0
+          and abs(remove_inward(3.0, 0.0, fr)[0]) < 1e-9
+          and near_(remove_inward(-3.0, 0.0, fr)[0], -3.0), fr)
+    fr = avs.shield_frames((-5.0, 10.0), [], polys_ne=[square])
+    check("shield: polygon footprint gets a frame",
+          len(fr) == 1 and near_(fr[0][1], -1.0)
+          and remove_inward(3.0, 0.0, fr)[0] < 3.0, fr)
+    fence_sq = [(-50.0, -50.0), (-50.0, 50.0), (50.0, 50.0), (50.0, -50.0)]
+    fr = avs.shield_frames((47.0, 0.0), [], fence_ne=fence_sq)
+    check("shield: geofence frame points inward",
+          len(fr) == 1 and near_(fr[0][1], -1.0)
+          and remove_inward(3.0, 0.0, fr)[0] < 3.0
+          and near_(remove_inward(-3.0, 0.0, fr)[0], -3.0), fr)
+    check("shield: nothing outside the geofence (breach is the caller's)",
+          avs.shield_frames((60.0, 0.0), [], fence_ne=fence_sq) == [])
+    # Neighbour shield: a stationary neighbour 5 m ahead, gap 4, decel 1.5
+    # allows sqrt(2*1.5*1) = 1.73 m/s toward it.
+    vn, ve = neighbour_shield(3.0, 0.0, (0.0, 0.0),
+                              [((5.0, 0.0), (0.0, 0.0))], 1.5, 4.0)
+    check("neighbour shield: closing speed capped",
+          near_(vn, math.sqrt(3.0)) and near_(ve, 0.0), (vn, ve))
+    vn, ve = neighbour_shield(3.0, 0.0, (0.0, 0.0),
+                              [((5.0, 0.0), (3.0, 0.0))], 1.5, 4.0)
+    check("neighbour shield: a pair flying together is untouched",
+          near_(vn, 3.0), vn)
+    vn, ve = neighbour_shield(3.0, 0.0, (0.0, 0.0),
+                              [((3.0, 0.0), (-2.0, 0.0))], 1.5, 4.0)
+    check("neighbour shield: never reversed (inside the gap, closing)",
+          near_(vn, 0.0), vn)
+    vn, ve = neighbour_shield(-3.0, 1.0, (0.0, 0.0),
+                              [((3.0, 0.0), (0.0, 0.0))], 1.5, 4.0)
+    check("neighbour shield: away and sideways untouched",
+          near_(vn, -3.0) and near_(ve, 1.0), (vn, ve))
+    vn, ve = neighbour_shield(3.0, 0.0, (0.0, 0.0),
+                              [((3.0, 0.0), (0.0, 0.0))], 1.5, 0.0)
+    check("neighbour shield: off at gap 0", near_(vn, 3.0), vn)
+    # A neighbour ahead-left: cutting the part toward it must not lengthen
+    # the command, nor hand back stick the wall shield removed.
+    fr = avs.shield_frames((15.0, 0.0), [wall])
+    sn, se = remove_inward(3.0, 0.0, fr)
+    vn, ve = neighbour_shield(sn, se, (15.0, 0.0),
+                              [((14.0, -4.0), (0.0, 0.0))], 1.5, 4.0, fr)
+    check("neighbour shield: never lengthens, never undoes the wall shield",
+          math.hypot(vn, ve) <= math.hypot(sn, se) + 1e-9 and vn <= sn + 1e-9,
+          (sn, se, vn, ve))
+
+    # ---- avoidance ellipses (sim S10) ----------------------------------
+    def ring_rect(n0, n1, e0, e1):
+        return [(n0, e0), (n0, e1), (n1, e1), (n1, e0)]
+
+    def contains(ell, ring):
+        return all(point_in_ellipse(v, ell) or abs(
+            ((v[0] - ell[0]) * ell[2] + (v[1] - ell[1]) * ell[3]) ** 2
+            / ell[4] ** 2 + ((v[1] - ell[1]) * ell[2]
+                             - (v[0] - ell[0]) * ell[3]) ** 2 / ell[5] ** 2
+            - 1.0) < 1e-6 for v in ring)
+
+    sq8 = ring_rect(22.0, 30.0, -4.0, 4.0)
+    e_sq = ellipse_fit(sq8, 1.5)
+    check("ellipse: a square is its enclosing circle",
+          abs(e_sq[4] - e_sq[5]) < 1e-9 and abs(e_sq[4] - math.sqrt(32)) < 1e-6
+          and abs(e_sq[0] - 26.0) < 1e-6 and abs(e_sq[1]) < 1e-6, e_sq)
+    bar = ring_rect(22.0, 28.0, -7.5, 7.5)            # 6 x 15, across north
+    e_bar = ellipse_fit(bar, 1.5)
+    check("ellipse: a bar's major axis runs along it, aspect at the cap",
+          abs(abs(e_bar[3]) - 1.0) < 1e-6
+          and abs(e_bar[4] / e_bar[5] - 1.5) < 1e-6, e_bar)
+    lshape = [(0.0, 0.0), (0.0, 30.0), (8.0, 30.0), (8.0, 8.0), (30.0, 8.0),
+              (30.0, 0.0)]
+    rng2 = random.Random(11)
+    blobs = [[(rng2.uniform(-20, 20), rng2.uniform(-9, 9)) for _ in range(9)]
+             for _ in range(20)]
+    check("ellipse: always contains its footprint",
+          all(contains(ellipse_fit(r, c), r)
+              for r in [sq8, bar, lshape] + blobs for c in (1.0, 1.5, 2.0)))
+    fr = ellipse_frame((15.0, 0.0), e_bar)
+    check("ellipse frame: on the axis, the normal is the axis",
+          fr and abs(fr[0] + 1.0) < 1e-6 and abs(fr[1]) < 1e-6
+          and not fr[3], fr)
+    fr = ellipse_frame((17.0, 3.0), e_bar)
+    check("ellipse frame: off the axis, the normal tilts away from it",
+          fr and fr[0] < 0 and fr[1] > 0.1, fr)
+    fr_flat = avs.shield_frames((17.0, 3.0), [(22.0, 28.0, -7.5, 7.5)])
+    fr_ell = avs.shield_frames((17.0, 3.0), [], ells_ne=[e_bar])
+    vf = remove_inward(3.0, 0.0, fr_flat)
+    ve_ = remove_inward(3.0, 0.0, fr_ell)
+    check("ellipse shield: the flat face leaves no sideways stick, the "
+          "ellipse does (toward the drone's own side)",
+          abs(vf[1]) < 1e-9 and ve_[1] > 0.2, (vf, ve_))
+    inside_pt = (e_bar[0], e_bar[1] + 7.0)            # inside the bar's ellipse
+    f = avs.GetObstacleForce(inside_pt, (0.0, 0.0), [], ells_ne=[e_bar])
+    fr = avs.shield_frames(inside_pt, [], ells_ne=[e_bar])
+    check("ellipse: inside, ejected outward at full strength, w = 1",
+          f[1] > 5.0 and len(fr) == 1 and fr[0][0] == 1.0, (f, fr))
+    check("ellipse: no force beyond r0_obs",
+          avs.GetObstacleForce((0.0, 0.0), (0.0, 0.0), [],
+                               ells_ne=[e_bar]) == (0.0, 0.0))
+    # The gate: compact shapes get one, long walls and concave blocks don't.
+    def ob_of(ring, oid):
+        verts = [[lat0 + dlat(n_), lon0 + dlon(e_)] for n_, e_ in ring]
+        o_ = normalize_polygon_obstacle(verts)
+        o_["id"] = oid
+        return o_
+    wall60 = ring_rect(22.0, 37.0, -30.0, 30.0)
+    big_l = [(0.0, 0.0), (0.0, 60.0), (12.0, 60.0), (12.0, 12.0),
+             (60.0, 12.0), (60.0, 0.0)]
+    got = {name: avoidance_ellipse(ob_of(r, i + 900))
+           for i, (name, r) in enumerate((("square", sq8), ("bar", bar),
+                                          ("wall", wall60), ("L", big_l)))}
+    check("ellipse gate: square and bar get one, a 60 m wall and a big L "
+          "block do not",
+          got["square"] and got["bar"] and got["wall"] is None
+          and got["L"] is None,
+          {k: (v and v["excess_m"]) for k, v in got.items()})
+    check("ellipse gate: max_excess 0 = footprints only",
+          avoidance_ellipse(ob_of(sq8, 950), max_excess_m=0.0) is None)
+    sq_ob = ob_of(sq8, 960)
+    ell_ne = ellipse_to_ne(avoidance_ellipse(sq_ob), lat0, lon0)
+    check("ellipse: lat/lon round trip lands where it was fitted",
+          abs(ell_ne[0] - 26.0) < 0.05 and abs(ell_ne[1]) < 0.05, ell_ne)
+    ring_ne = polygon_to_ne(ellipse_ring_latlon(avoidance_ellipse(sq_ob),
+                                                n=16), lat0, lon0)
+    check("ellipse: the drawn ring traces the ellipse",
+          all(abs(math.hypot(p[0] - ell_ne[0], p[1] - ell_ne[1]) - ell_ne[4])
+              < 0.05 for p in ring_ne), ring_ne[:2])
 
     print("\n%s" % ("ALL PASS" if ok[0] else "FAILURES ABOVE"))
     return 0 if ok[0] else 1

@@ -238,6 +238,28 @@
     # Repulsion gain (max push ~= CObs * 1.45 m/s at contact; 4.3 matches the
     # Unity sim). CLI: -CObs
     CObs = 4.3
+    # Stick shields: they only ever REMOVE part of the shared stick, never add
+    # any. Within DShield metres of an obstacle or the geofence, the part of
+    # the stick flying a drone INTO it fades out (fully at the surface), so a
+    # drone stops instead of fighting the repulsion; flying along or away is
+    # untouched. The part closing on a neighbour is held to what a
+    # NeighbourDecel (m/s^2) brake could shed before NeighbourGap metres, so
+    # the rear of the formation stops behind a front row held by an obstacle
+    # instead of piling into it. Keep NeighbourGap above MinSeparation.
+    # 0 m turns either shield off. CLI: -DShield / -NeighbourGap / -NeighbourDecel
+    DShield = 10.0
+    NeighbourGap = 4.0
+    NeighbourDecel = 1.5
+    # Obstacle ellipses (the Unity sim's Ellipse shape): an obstacle is avoided
+    # as the smallest ellipse round its footprint (aspect at most EllipseCap,
+    # 1-2) when that ellipse stays within EllipseMaxExcess metres of the
+    # footprint everywhere, else as the footprint itself. A flat face stalls a
+    # drone flown square at it; a curved one turns it round. Compact buildings,
+    # pillars and small rectangles get ellipses (the GUI draws them dashed);
+    # long walls and merged blocks stay flat. 0 = footprints only.
+    # CLI: -EllipseMaxExcess / -EllipseCap
+    EllipseMaxExcess = 5.0
+    EllipseCap = 1.5
 
     # --- Automatic obstacle map (GUI "Build obstacle map") ---
     # $true = the GUI makes NO outbound geodata requests (swisstopo LiDAR and

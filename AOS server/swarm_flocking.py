@@ -133,6 +133,14 @@ from olfati_saber import (
     polygon_to_ne,
     point_in_polygon,
     obstacles_near,
+    remove_inward,
+    neighbour_shield,
+    avoidance_ellipse,
+    avoidance_ellipses,
+    ellipse_to_ne,
+    point_in_ellipse,
+    DEFAULT_ELLIPSE_CAP,
+    DEFAULT_ELLIPSE_MAX_EXCESS_M,
     DEFAULT_SHAPES_FILE,
 )
 # The controller only READS shapes.json (the GUI is its single writer): it
@@ -209,6 +217,22 @@ START_ALT_FLOOR_M = 3.0
 # 2026-07-04 flight where a command/telemetry channel permutation drove pair
 # 2-3 to 2.9 m with nothing reacting. <= 0 disables the check.
 DEFAULT_MIN_SEPARATION_M = 3.0
+
+# Stick shields (olfati_saber.remove_inward / neighbour_shield, ported from the
+# Unity sim). The stick is a feed-forward every drone gets in full, so pushed
+# at a wall only the front row felt the repulsion and the rest closed on it
+# until min-separation stopped the swarm (6 drones: 1.2 m apart, TODO.md "Tune
+# obstacle avoidance"). The shields only REMOVE stick: the part heading into
+# an obstacle/geofence within DEFAULT_D_SHIELD_M, and the part closing on a
+# neighbour faster than a DEFAULT_NEIGHBOUR_DECEL brake could shed before
+# DEFAULT_NEIGHBOUR_GAP_M. Chosen on a kinematic replica of this loop (5 Hz
+# fixes, 0.3 s velocity lag, 3/6/10 drones, full stick into a wall, a
+# footprint and the fence): no stop, closest pair 3.4-4.0 m; open-sky flight
+# is identical. The gap stays above both min-separation settings (2 m in the
+# config, 3 m here) because the pair settles ~0.3 m inside it.
+DEFAULT_D_SHIELD_M = 10.0
+DEFAULT_NEIGHBOUR_GAP_M = 4.0
+DEFAULT_NEIGHBOUR_DECEL = 1.5
 
 # Identity probe: how long to wait for one slot's marker to come back through
 # an RC broker. The server's fallback send path takes ~220 ms per command
@@ -864,6 +888,25 @@ SHAPE_ACTIONS = frozenset((
     "set_geofence", "clear_geofence"))
 
 
+def warm_ellipse_cache(obstacles, meta):
+    """Fit every obstacle's avoidance ellipse NOW, before the snapshot is
+    published, so the control loop only ever does cached lookups (a fit
+    takes up to ~30 ms; 400 obstacles ~2 s, on the listener thread). The
+    settings come from meta["obstacle_params"]; if they ever disagree with
+    the loop's, the loop just fits lazily — correctness never depends on
+    this. Returns how many obstacles are avoided as ellipses."""
+    params = (meta or {}).get("obstacle_params") or {}
+    excess = params.get("ellipse_max_excess_m", 0.0)
+    if not excess:
+        return 0
+    n = len(avoidance_ellipses(obstacles, params.get(
+        "ellipse_cap", DEFAULT_ELLIPSE_CAP), excess))
+    if obstacles:
+        print(f"[shapes] {n} of {len(obstacles)} obstacle(s) avoided as "
+              f"ellipses (within {excess:g} m of the footprint)")
+    return n
+
+
 def apply_shapes_reload(reader, meta, why=""):
     """Re-read shapes.json through `reader` and publish the result into meta.
 
@@ -879,6 +922,7 @@ def apply_shapes_reload(reader, meta, why=""):
     # just changed), so meta can never lag a snapshot the reader already has.
     if changed or meta.get("obstacles") is not snap.obstacles:
         changed = True
+        warm_ellipse_cache(snap.obstacles, meta)
         meta["obstacles"] = snap.obstacles
         meta["geofence"] = snap.geofence
         meta["facades"] = snap.facades
@@ -921,12 +965,15 @@ def feed_meta(meta):
 OBSTACLE_PREFILTER_MARGIN_M = 2.0
 
 
-def drones_inside_obstacles(swarm, obstacles):
+def drones_inside_obstacles(swarm, obstacles, ellipse_cap=DEFAULT_ELLIPSE_CAP,
+                            ellipse_max_excess_m=0.0):
     """[(drone_id, obstacle), ...] for every drone with a GPS fix that is
-    horizontally INSIDE an obstacle. Arming such a drone would fire the
-    β-agent's inside branch — a full ~6 m/s ejection toward the nearest edge,
-    at whatever altitude — so the arm edge refuses instead. Merged auto-map
-    blocks and filled courtyards make this likelier than it used to be."""
+    horizontally INSIDE an obstacle, as the controller AVOIDS it: its
+    avoidance ellipse when it gets one (pass the controller's settings), else
+    its footprint. Arming such a drone would fire the β-agent's inside branch
+    — a full ~6 m/s ejection toward the nearest edge, at whatever altitude —
+    so the arm edge refuses instead. Merged auto-map blocks, filled
+    courtyards and ellipses make this likelier than it used to be."""
     hits = []
     for did, drone in sorted(swarm.drones.items()):
         t = drone.telemetry
@@ -934,8 +981,13 @@ def drones_inside_obstacles(swarm, obstacles):
                 or (t.get('lat') == 0 and t.get('lon') == 0)):
             continue
         lat, lon = t['lat'], t['lon']
-        for ob in obstacles_near(obstacles, lat, lat, lon, lon, 0.5):
-            if ob.get("kind") == "poly" and ob.get("vertices"):
+        for ob in obstacles_near(obstacles, lat, lat, lon, lon,
+                                 0.5 + ellipse_max_excess_m):
+            ell = avoidance_ellipse(ob, ellipse_cap, ellipse_max_excess_m)
+            if ell is not None:
+                inside = point_in_ellipse(
+                    (0.0, 0.0), ellipse_to_ne(ell, lat, lon))
+            elif ob.get("kind") == "poly" and ob.get("vertices"):
                 inside = point_in_polygon(
                     0.0, 0.0, polygon_to_ne(ob["vertices"], lat, lon))
             else:
@@ -1124,10 +1176,22 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         stitch_ctrl=None, cmd_sender=None, identity_check=True,
         min_separation=DEFAULT_MIN_SEPARATION_M, avoid=None,
         plane_ctrl=None, max_alt=MAX_ALT_M, recorder=None,
-        pose_solver=None, img_stream=None, shapes_reader=None):
+        pose_solver=None, img_stream=None, shapes_reader=None,
+        nbr_gap=0.0, nbr_decel=DEFAULT_NEIGHBOUR_DECEL):
     print("\n--- Olfati-Saber Swarm Mode ---")
     print(f"  Drones: {sorted(swarm.drones.keys())}")
     print(f"  c_vm={olfati.c_vm}  r0_coh={olfati.r0_coh}  scale={olfati.scale}")
+    d_shield = avoid.d_shield_m if avoid is not None else 0.0
+    print("  Stick shields: obstacle/geofence "
+          + (f"within {d_shield:.1f} m" if d_shield > 0 else "OFF")
+          + ", neighbour "
+          + (f"gap {nbr_gap:.1f} m / brake {nbr_decel:.1f} m/s²"
+             if nbr_gap > 0 and nbr_decel > 0 else "OFF"))
+    ell_cap = avoid.ellipse_cap if avoid is not None else DEFAULT_ELLIPSE_CAP
+    ell_excess = avoid.ellipse_max_excess_m if avoid is not None else 0.0
+    print("  Obstacle ellipses: "
+          + (f"cap {ell_cap:g}, where within {ell_excess:g} m of the footprint"
+             if ell_excess > 0 else "OFF (footprints only)"))
     if min_separation > 0:
         print(f"  Min-separation failsafe: auto-STOP below {min_separation:.1f} m")
     else:
@@ -1287,12 +1351,15 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
             # Inside-obstacle gate: never arm a drone that sits inside an
             # obstacle column (it would be ejected at ~6 m/s at once).
             inside = drones_inside_obstacles(
-                swarm, (meta or {}).get("obstacles") or [])
+                swarm, (meta or {}).get("obstacles") or [], ell_cap,
+                ell_excess)
             if inside:
                 desc = ", ".join(
-                    "drone %s in obstacle #%s%s" % (
+                    "drone %s in obstacle #%s%s%s" % (
                         did, ob.get("id"),
-                        (" (%s)" % ob["label"]) if ob.get("label") else "")
+                        (" (%s)" % ob["label"]) if ob.get("label") else "",
+                        " (its avoidance ellipse)" if avoidance_ellipse(
+                            ob, ell_cap, ell_excess) else "")
                     for did, ob in inside)
                 refuse_start(desc + " — remove or reshape that obstacle in "
                              "the GUI, or move the drone",
@@ -1774,7 +1841,10 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         # of a gps_to_local per vertex. The geofence is never filtered.
         all_obstacles = (meta or {}).get("obstacles") or []
         if all_obstacles:
-            r0_m = (avoid.r0_obs * avoid.scale) if avoid is not None else 6.0
+            # The command shield can reach farther than the repulsion, and an
+            # avoidance ellipse stands up to ell_excess past the stored bbox.
+            r0_m = (max(avoid.r0_obs * avoid.scale, avoid.d_shield_m)
+                    if avoid is not None else 6.0) + ell_excess
             fix_lats = [t['lat'] for _, t in fixes]
             fix_lons = [t['lon'] for _, t in fixes]
             obstacles = obstacles_near(
@@ -1784,14 +1854,22 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         else:
             obstacles = all_obstacles
         fence = (meta or {}).get("geofence")
-        # Partition by kind. A polygon obstacle (a picked building footprint)
-        # ALSO carries a bounding box for old readers, so it satisfies both
-        # branches — feeding it to both would count its repulsion TWICE.
-        rects_ne = [rect_to_ne(ob, lat_ref, lon_ref) for ob in obstacles
-                    if ob.get("kind") != "poly"]
-        polys_ne = [polygon_to_ne(ob["vertices"], lat_ref, lon_ref)
-                    for ob in obstacles
-                    if ob.get("kind") == "poly" and ob.get("vertices")]
+        # Partition by the shape each obstacle is AVOIDED as, exactly one
+        # each: its ellipse when it gets one (ELLIPSE gotcha in CLAUDE.md;
+        # cached at shapes load, so this is a lookup), else by kind. A polygon
+        # obstacle (a picked building footprint) ALSO carries a bounding box
+        # for old readers, so it satisfies both kind branches — feeding it to
+        # both would count its repulsion TWICE.
+        rects_ne, polys_ne, ells_ne = [], [], []
+        for ob in obstacles:
+            ell = avoidance_ellipse(ob, ell_cap, ell_excess)
+            if ell is not None:
+                ells_ne.append(ellipse_to_ne(ell, lat_ref, lon_ref))
+            elif ob.get("kind") != "poly":
+                rects_ne.append(rect_to_ne(ob, lat_ref, lon_ref))
+            elif ob.get("vertices"):
+                polys_ne.append(polygon_to_ne(ob["vertices"], lat_ref,
+                                              lon_ref))
         fence_ne = (polygon_to_ne(fence, lat_ref, lon_ref)
                     if fence and len(fence) >= 3 else None)
 
@@ -2079,6 +2157,18 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         # algorithm only contributes a correction (neighbour-velocity consensus
         # + cohesion) that gets added on top.
         resp_map = {}   # per-drone live rotation fit for the GUI, this tick
+        # Neighbour shield inputs, snapshotted once so the drone order cannot
+        # matter: every placed drone (fenced-out ones too — still aircraft),
+        # with the velocity it is being SENT right now. That is known
+        # exactly, where telemetry vx/vy is fresh at only ~1-2 Hz; a braked
+        # or fenced-out drone reads 0, which is what it is flying. Off on a
+        # vertical wall, as in the sim: stacked drones are horizontally
+        # ~0 m apart by design, and the 3D min-separation check covers them.
+        nbr_on = (nbr_gap > 0 and nbr_decel > 0 and plane_corr is None
+                  and plane_alt is None)
+        nbr_state = ({j: (snap[j][0], (swarm.drones[j].pitch,
+                                       swarm.drones[j].roll))
+                      for j in snap} if nbr_on else {})
         for did, ctrl in swarm.drones.items():
             if did not in snap:
                 continue  # no fix → DroneController holds last set_velocity
@@ -2135,11 +2225,31 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
                 # stronger authority and the plane's restoring term is clamped
                 # (MAX_PLANE_MPS) so it can never win an argument with it.
                 o_n, o_e = 0.0, 0.0
-                if avoid is not None and (rects_ne or polys_ne or fence_ne):
+                frames = []
+                if avoid is not None and (rects_ne or polys_ne or ells_ne
+                                          or fence_ne):
                     o_n, o_e = avoid.GetObstacleForce(
-                        self_pos, self_vel, rects_ne, fence_ne, polys_ne)
-                v_n_total = v_n_des + v_n_corr + o_n
-                v_e_total = v_e_des + v_e_corr + o_e
+                        self_pos, self_vel, rects_ne, fence_ne, polys_ne,
+                        ells_ne)
+                    frames = avoid.shield_frames(
+                        self_pos, rects_ne, fence_ne, polys_ne,
+                        ells_ne=ells_ne)
+                # Stick shields (DEFAULT_D_SHIELD_M): this drone's share of
+                # the stick, minus the part flying it into an obstacle or the
+                # fence, then minus the part closing on a neighbour too fast.
+                # Only ever removes stick. The neighbour shield works in what
+                # is actually flown (post --slow), hence the scale round trip.
+                v_n_stick, v_e_stick = remove_inward(v_n_des, v_e_des, frames)
+                if nbr_on and speed_scale > 0:
+                    v_n_stick, v_e_stick = neighbour_shield(
+                        v_n_stick * speed_scale, v_e_stick * speed_scale,
+                        self_pos,
+                        [nbr_state[j] for j in nbr_state if j != did],
+                        nbr_decel, nbr_gap, frames)
+                    v_n_stick /= speed_scale
+                    v_e_stick /= speed_scale
+                v_n_total = v_n_stick + v_n_corr + o_n
+                v_e_total = v_e_stick + v_e_corr + o_e
                 v_n_total, v_e_total = clamp_mag2(v_n_total, v_e_total, MAX_CMD_MPS)
                 # --slow: scale the combined command (joystick desired + swarm
                 # correction) uniformly so the whole motion just runs slower —
@@ -2184,7 +2294,8 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
                         v_up=(round(plane_vup[did], 3)
                               if plane_vup is not None
                               and did in plane_vup else None),
-                        alt_cmd=round(alt_cmd, 2))
+                        alt_cmd=round(alt_cmd, 2),
+                        v_n_stick=v_n_stick, v_e_stick=v_e_stick)
                 # DJI VS is in GROUND/VELOCITY mode (SwarmActivity sets
                 # FlightCoordinateSystem.GROUND), so pitch = north m/s and
                 # roll = east m/s. We send world-frame velocities directly —
@@ -2434,6 +2545,44 @@ def main():
                     help="Obstacle/geofence repulsion gain (default 4.3, "
                          "matching the Unity sim; max push ~= c_obs * 1.45 "
                          "m/s at contact).")
+    ap.add_argument("--d-shield", type=float, default=DEFAULT_D_SHIELD_M,
+                    metavar="M",
+                    help="Stick shield range in PHYSICAL metres (default "
+                         f"{DEFAULT_D_SHIELD_M:g}; 0 = off): within it, the "
+                         "part of the stick flying a drone INTO an obstacle "
+                         "or the geofence is faded out (fully at the "
+                         "surface), so the drone stops instead of fighting "
+                         "the repulsion. Along and away are untouched.")
+    ap.add_argument("--neighbour-gap", type=float,
+                    default=DEFAULT_NEIGHBOUR_GAP_M, metavar="M",
+                    help="Neighbour shield gap in metres (default "
+                         f"{DEFAULT_NEIGHBOUR_GAP_M:g}; 0 = off): the part of "
+                         "a drone's stick closing on a neighbour is held to "
+                         "what a --neighbour-decel brake could shed before "
+                         "this gap, so the rear of a formation stops behind "
+                         "a front row held by an obstacle. Keep it above "
+                         "--min-separation. Off on a vertical-plane wall.")
+    ap.add_argument("--neighbour-decel", type=float,
+                    default=DEFAULT_NEIGHBOUR_DECEL, metavar="MPS2",
+                    help="Neighbour shield braking budget in m/s^2 (default "
+                         f"{DEFAULT_NEIGHBOUR_DECEL:g}); lower holds the "
+                         "stick back earlier.")
+    ap.add_argument("--ellipse-max-excess", type=float,
+                    default=DEFAULT_ELLIPSE_MAX_EXCESS_M, metavar="M",
+                    help="Avoid an obstacle as the smallest ellipse round its "
+                         "footprint (the Unity sim's Ellipse shape) when that "
+                         "ellipse stays within this many metres of the "
+                         "footprint everywhere; otherwise as the footprint "
+                         f"(default {DEFAULT_ELLIPSE_MAX_EXCESS_M:g}; 0 = "
+                         "footprints only). Curved faces turn a drone flown "
+                         "square at a compact building round it instead of "
+                         "stalling it. Long walls and big blocks stay flat.")
+    ap.add_argument("--ellipse-cap", type=float, default=DEFAULT_ELLIPSE_CAP,
+                    metavar="ASPECT",
+                    help="Longest the avoidance ellipse may be against its "
+                         f"width, 1-2 (default {DEFAULT_ELLIPSE_CAP:g}, the "
+                         "sim's; 1 = the enclosing circle). Longer ellipses "
+                         "have flatter sides.")
     ap.add_argument("--shapes-file", default=DEFAULT_SHAPES_FILE,
                     metavar="PATH",
                     help="JSON file the obstacles/geofence/facades are read "
@@ -2497,6 +2646,21 @@ def main():
                  "at least as far out as it repels)")
     if args.c_obs < 0:
         ap.error("--c-obs must be >= 0")
+    if args.d_shield < 0:
+        ap.error("--d-shield must be >= 0 (0 disables the obstacle shield)")
+    if args.neighbour_gap < 0:
+        ap.error("--neighbour-gap must be >= 0 (0 disables the neighbour "
+                 "shield)")
+    if args.neighbour_decel <= 0:
+        ap.error("--neighbour-decel must be > 0")
+    if args.ellipse_max_excess < 0:
+        ap.error("--ellipse-max-excess must be >= 0 (0 = footprints only)")
+    if not (1.0 <= args.ellipse_cap <= 2.0):
+        ap.error("--ellipse-cap must be in [1, 2]")
+    if 0 < args.neighbour_gap <= args.min_separation:
+        print(f"WARNING: --neighbour-gap {args.neighbour_gap:g} m is not "
+              f"above --min-separation {args.min_separation:g} m: pairs held "
+              f"at the gap will trip the min-separation failsafe")
     if not (GIMBAL_PITCH_MIN <= args.gimbal_pitch <= GIMBAL_PITCH_MAX):
         ap.error(f"--gimbal-pitch must be in "
                  f"[{GIMBAL_PITCH_MIN:.0f}, {GIMBAL_PITCH_MAX:.0f}] (DJI Mini 3 Pro)")
@@ -2632,6 +2796,10 @@ def main():
             "plane_mode": args.plane_mode, "plane_gain": args.plane_gain,
             "plane_leash": args.plane_leash, "max_alt": args.max_alt,
             "d_obs": args.d_obs, "r0_obs": args.r0_obs, "c_obs": args.c_obs,
+            "d_shield": args.d_shield, "neighbour_gap": args.neighbour_gap,
+            "neighbour_decel": args.neighbour_decel,
+            "ellipse_cap": args.ellipse_cap,
+            "ellipse_max_excess": args.ellipse_max_excess,
             "shapes_file": args.shapes_file,
             "recording_dir": args.recording_dir,
             "record_max_s": args.record_max_s,
@@ -2910,7 +3078,9 @@ def main():
     # (inert at the default c_vm = 0).
     avoid = ObstacleAvoidance(d_obs_m=args.d_obs, r0_obs_m=args.r0_obs,
                               c_obs=args.c_obs, c_vm=args.c_vm,
-                              scale=args.scale)
+                              scale=args.scale, d_shield_m=args.d_shield,
+                              ellipse_cap=args.ellipse_cap,
+                              ellipse_max_excess_m=args.ellipse_max_excess)
 
     # GUI-drawn shapes persist across controller restarts in a JSON file next
     # to this script (unless --shapes-file points elsewhere).
@@ -3027,8 +3197,16 @@ def main():
             "d_obs_m": args.d_obs,
             "r0_obs_m": args.r0_obs,
             "c_obs": args.c_obs,
+            "d_shield_m": args.d_shield,
+            "neighbour_gap_m": args.neighbour_gap,
+            "neighbour_decel": args.neighbour_decel,
+            # The GUI draws the avoidance ellipses with these, so what the map
+            # shows is what the controller avoids.
+            "ellipse_cap": args.ellipse_cap,
+            "ellipse_max_excess_m": args.ellipse_max_excess,
         },
     }
+    warm_ellipse_cache(obstacles, swarm_meta)
 
     swarming = threading.Event()   # cleared = held (do nothing); set = flocking
     threading.Thread(target=command_listener,
@@ -3063,7 +3241,8 @@ def main():
             # the mapping it is written to. Passed as arguments rather than through
             # swarm_meta, which TelemetryFeedPublisher JSON-encodes at 5 Hz.
             pose_solver=pose_solver, img_stream=img_stream,
-            shapes_reader=shapes_reader)
+            shapes_reader=shapes_reader,
+            nbr_gap=args.neighbour_gap, nbr_decel=args.neighbour_decel)
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:

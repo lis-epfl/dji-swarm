@@ -62,8 +62,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # stdlib, no ds_wrapper — safe to import here). The GUI keeps its own store so
 # obstacles/geofence can be drawn, saved, and shown with NO controller running.
 from olfati_saber import (
+    DEFAULT_ELLIPSE_CAP,
+    DEFAULT_ELLIPSE_MAX_EXCESS_M,
     DEFAULT_SHAPES_FILE,
     ShapesError,
+    avoidance_ellipse,
+    ellipse_ring_latlon,
 )
 # shapes.json has ONE writer: this server. Every edit is a ShapesWriter
 # transaction (validated, saved atomically, identified by the sha of the file
@@ -316,6 +320,36 @@ SHAPE_EDIT_ACTIONS = frozenset((
     "set_geofence", "clear_geofence"))
 
 
+def _ellipse_overlay(obstacles, state):
+    """{"ellipses": {id: [[lat, lon], ...]}, "ellipse_params": {...}}: the
+    outline of every obstacle the controller avoids as its ellipse rather
+    than its footprint (olfati_saber.avoidance_ellipse — the same code, so
+    the map shows exactly what is avoided). Settings come from the running
+    controller's feed (meta.obstacle_params); with no controller, the
+    defaults. The page re-fetches /shapes when the feed's settings differ
+    from the ones reported here."""
+    params = ((state.snapshot().get("meta") or {}).get("obstacle_params")
+              or {}) if state is not None else {}
+    if "ellipse_max_excess_m" in params:
+        cap = params.get("ellipse_cap", DEFAULT_ELLIPSE_CAP)
+        excess = params["ellipse_max_excess_m"]
+        source = "controller"
+    else:
+        cap, excess, source = (DEFAULT_ELLIPSE_CAP,
+                               DEFAULT_ELLIPSE_MAX_EXCESS_M, "default")
+    rings = {}
+    for ob in obstacles or ():
+        try:
+            ell = avoidance_ellipse(ob, cap, excess)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            ell = None
+        if ell is not None:
+            rings[str(ob.get("id"))] = ellipse_ring_latlon(ell)
+    return {"ellipses": rings,
+            "ellipse_params": {"cap": cap, "max_excess_m": excess,
+                               "source": source}}
+
+
 def make_handler(state, cmd_sock=None, cmd_addr=None, writer=None,
                  sync=None, footprints=None, extra=None):
     """`extra` = the auto-obstacle-map routes (automap.AutoMapService), or
@@ -383,6 +417,7 @@ def make_handler(state, cmd_sock=None, cmd_addr=None, writer=None,
                     return
                 out = cur.as_json()
                 out["ok"] = True
+                out.update(_ellipse_overlay(cur.obstacles, state))
                 self._json(200, out)
                 return
 

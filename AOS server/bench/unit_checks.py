@@ -385,6 +385,20 @@ def check_inside_gate(rep):
     rep.check(hits == [(1, 1), (2, 2)], "inside-obstacle gate found %s, "
               "expected drone 1 in #1 and drone 2 in #2 (drone 4 has no fix, "
               "drone 5 is inside the bbox but outside the triangle)" % hits)
+    # With ellipses on, the gate tests the shape actually AVOIDED: the 10 m
+    # square #1 is avoided as its circle (r = 7.07 m round (15, 0)), so drone
+    # 6 at (15, 6.5) — outside the square, inside the circle — must be found
+    # too, and the bbox prefilter must reach it.
+    sw = _swarm_with({1: (15, 0, 14), 6: (15, 6.5, 14), 7: (15, 7.5, 14)})
+    hits = [(d, ob["id"]) for d, ob in sf.drones_inside_obstacles(
+        sw, [rect], 1.5, 5.0)]
+    rep.check(hits == [(1, 1), (6, 1)], "inside-obstacle gate with ellipses "
+              "found %s, expected drones 1 and 6 in #1's circle (drone 7 is "
+              "outside it)" % hits)
+    hits = [(d, ob["id"]) for d, ob in sf.drones_inside_obstacles(
+        sw, [rect], 1.5, 0.0)]
+    rep.check(hits == [(1, 1)], "inside-obstacle gate with ellipses OFF "
+              "found %s, expected only drone 1" % hits)
 
 
 def check_shapes_reload(rep):

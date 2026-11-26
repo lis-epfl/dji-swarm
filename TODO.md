@@ -190,6 +190,49 @@ advances a task. Don't delete finished items; tick them.
         carries the pair to about 1.0 m. Consider damping the stick component when a drone's
         neighbours ahead are being repelled, or raising `MinSeparation` toward the 3 m
         default. The bench accepts this stop and notes it.
+      - 2026-11-26: stick shields ported from the Unity sim, on by default, not yet flown.
+        - **What:** each drone's copy of the stick loses the part heading into an obstacle or
+          the geofence within 10 m (`--d-shield`), and the part closing on a neighbour faster
+          than a 1.5 m/s² brake could shed before 4 m (`--neighbour-gap`,
+          `--neighbour-decel`). They only remove stick. Cohesion and the β force are
+          unchanged. Config keys `DShield`/`NeighbourGap`/`NeighbourDecel`; 0 m turns one
+          off. The sim's `OlfatiSaber.cs` and `swarm_replica.py` are the reference.
+        - **Tuned on** a kinematic replica of the control loop (5 Hz fixes, 0.3 s velocity
+          lag), full stick into the bench's wall, footprint and geofence with 3/6/10 drones.
+          Without shields, every push ended in a min-separation stop (closest pair
+          0.96–1.65 m) except 3 drones at the footprint. With them (gap 4 m): no stop,
+          closest pair 3.4–4.0 m, ~2.5 m off the obstacle. Open-sky
+          flight is identical. Gap 3 m held pairs at ~2.8 m, too close to the script's
+          3 m min-separation default, hence 4 m.
+        - **Bench:** `sitl_flight` (real controller, 6 drones) now *requires* the pushes to
+          end without a stop and pairs ≥ 2.5 m. Measured 3.85 m (building) and 3.78 m
+          (wall), and the front drones must stop ≥ 2.0 m off the obstacle (2.7 m measured;
+          1.5 m with the obstacle shield removed). New mutants N28/N29 remove each shield;
+          both caught, M20 retargeted and still caught.
+        - **Still open:**
+          - A drone dead behind a narrow obstacle's flat face loses its stick and nothing
+            turns it sideways, so the swarm can still stall (and then hit min-separation)
+            on a pillar in its path. The sim solves that with "slide round buildings"
+            (`SlideRoundObstacles`); not ported.
+            - 2026-11-26: compact obstacles are now avoided as the sim's S10 ellipses, not
+              yet flown (`--ellipse-max-excess` 5 m, `--ellipse-cap` 1.5; config keys
+              `EllipseMaxExcess`/`EllipseCap`). The curved normal leaves a drone the
+              sideways stick. Replica, 6 drones, 12 seeds: an 8×8 m building and two
+              bars (6×15 m across the path, 10×6 m along it) were passed intact 12/12
+              as ellipses, 0/12 as footprints.
+              The port matches the sim's replica to 1 µm on 205 footprints.
+            - Only obstacles whose ellipse stays within 5 m of the footprint get one. Our
+              merged auto-map blocks are concave: at cap 1.5 the EPFL map's ellipses would
+              reach a median 22 m (worst 76 m) past the walls and close streets, so 51 of
+              its 55 obstacles keep their footprints. Long walls stay flat on purpose.
+            - Start is refused inside an ellipse; the GUI draws the ellipses dashed.
+            - Bench: `sitl_flight` flies west past a compact building, 2 m off-centre
+              (every drone must get past it), and arms inside its ellipse (refused).
+              Mutants N30/N31.
+            - Still stalls: a drone exactly on an obstacle's axis (no side to slide to),
+              and long flat faces. For those, port the sim's slide rules.
+          - Fly it: watch `v_*_stick` against `v_*_des` in `swarm_debug.csv`, and whether
+            10 m of shield makes the swarm feel sluggish near buildings.
 - [ ] Find out how reliable swisstopo's mapping of trees and other tall objects is (position,
       outline, height, how up to date). Decides whether it can feed automated obstacle creation.
       - 2026-11-24 research notes (see `AOS server/OBSTACLE_DATA_SOURCES.md`, "Deferred"):

@@ -50,6 +50,10 @@
 #                                     # radius (physical metres); -CObs sets the gain.
 #                                     # The obstacles/geofence themselves are drawn on the
 #                                     # GUI map and persist in shapes.json.
+#   .\dji-flocking.ps1 -DShield 0 -NeighbourGap 0   # turn the stick shields off (obstacle
+#                                     # range m / neighbour gap m; -NeighbourDecel m/s^2)
+#   .\dji-flocking.ps1 -EllipseMaxExcess 0   # avoid every obstacle as its footprint (no
+#                                     # ellipses); -EllipseCap sets their max aspect (1-2)
 #   .\dji-flocking.ps1 -AirlinkBands 2G4,2G4,5G8   # per-drone RF band split (2G4|5G8|DUAL|-),
 #                                     # one value = all drones; sent as a one-shot AIRLINK
 #                                     # command to each RC at startup (results on the RC screen)
@@ -91,6 +95,11 @@ param(
     [double]$DObs,
     [double]$R0Obs,
     [double]$CObs,
+    [double]$DShield,
+    [double]$NeighbourGap,
+    [double]$NeighbourDecel,
+    [double]$EllipseMaxExcess,
+    [double]$EllipseCap,
     [switch]$ConvexHull,
     [switch]$PointInwards,
     [switch]$DemoStitch,
@@ -129,6 +138,8 @@ $settings = @{
     ImageStream = $false; ImageStreamPose = $false
     Cvm = 0.0; R0 = 150.0; Scale = 10.0
     DObs = 5.0; R0Obs = 6.0; CObs = 4.3
+    DShield = 10.0; NeighbourGap = 4.0; NeighbourDecel = 1.5
+    EllipseMaxExcess = 5.0; EllipseCap = 1.5
     DroneIPs = @()
     IdentityCheck = $true; MinSeparation = 3.0
     PlaneMode = $false; PlaneGain = 0.25; PlaneLeash = 12.0; MaxAlt = 30.0
@@ -173,6 +184,11 @@ if ($PSBoundParameters.ContainsKey('MinSeparation')){ $settings.MinSeparation = 
 if ($PSBoundParameters.ContainsKey('DObs'))         { $settings.DObs = $DObs }
 if ($PSBoundParameters.ContainsKey('R0Obs'))        { $settings.R0Obs = $R0Obs }
 if ($PSBoundParameters.ContainsKey('CObs'))         { $settings.CObs = $CObs }
+if ($PSBoundParameters.ContainsKey('DShield'))      { $settings.DShield = $DShield }
+if ($PSBoundParameters.ContainsKey('NeighbourGap')) { $settings.NeighbourGap = $NeighbourGap }
+if ($PSBoundParameters.ContainsKey('NeighbourDecel')) { $settings.NeighbourDecel = $NeighbourDecel }
+if ($PSBoundParameters.ContainsKey('EllipseMaxExcess')) { $settings.EllipseMaxExcess = $EllipseMaxExcess }
+if ($PSBoundParameters.ContainsKey('EllipseCap'))   { $settings.EllipseCap = $EllipseCap }
 # -ConvexHull / -DemoStitch are convenience aliases that force a heading mode.
 if ($ConvexHull -and $DemoStitch) { throw "-ConvexHull and -DemoStitch are mutually exclusive" }
 if ($ConvexHull)                                    { $settings.Heading = 'convexhull' }
@@ -207,6 +223,11 @@ $MinSeparation = [double]$settings.MinSeparation
 $DObs          = [double]$settings.DObs
 $R0Obs         = [double]$settings.R0Obs
 $CObs          = [double]$settings.CObs
+$DShield       = [double]$settings.DShield
+$NeighbourGap  = [double]$settings.NeighbourGap
+$NeighbourDecel = [double]$settings.NeighbourDecel
+$EllipseMaxExcess = [double]$settings.EllipseMaxExcess
+$EllipseCap    = [double]$settings.EllipseCap
 $AirlinkBands     = @($settings.AirlinkBands | Where-Object { "$_".Trim() -ne '' })
 $AirlinkBandwidth = @($settings.AirlinkBandwidth | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
 $VideoMode        = "$($settings.VideoMode)".Trim()
@@ -260,6 +281,16 @@ if ($PlaneMode -and $Heading -ne 'manual') {
 if ($DObs -le 0) { throw "DObs must be > 0 (physical metres) (got $DObs)" }
 if ($R0Obs -lt $DObs) { throw "R0Obs must be >= DObs (detect at least as far as the repulsion reaches) (got R0Obs=$R0Obs, DObs=$DObs)" }
 if ($CObs -lt 0) { throw "CObs must be >= 0 (got $CObs)" }
+if ($DShield -lt 0) { throw "DShield must be >= 0 (0 disables the obstacle shield) (got $DShield)" }
+if ($NeighbourGap -lt 0) { throw "NeighbourGap must be >= 0 (0 disables the neighbour shield) (got $NeighbourGap)" }
+if ($NeighbourDecel -le 0) { throw "NeighbourDecel must be > 0 (got $NeighbourDecel)" }
+if ($EllipseMaxExcess -lt 0) { throw "EllipseMaxExcess must be >= 0 (0 = footprints only) (got $EllipseMaxExcess)" }
+if ($EllipseCap -lt 1 -or $EllipseCap -gt 2) { throw "EllipseCap must be in [1, 2] (got $EllipseCap)" }
+if ($NeighbourGap -gt 0 -and $NeighbourGap -le $MinSeparation) {
+    Write-Host ("[dji-flocking] WARNING: NeighbourGap $NeighbourGap m is not above " +
+                "MinSeparation $MinSeparation m - pairs held at the gap will trip " +
+                "the min-separation failsafe.") -ForegroundColor Yellow
+}
 # Bounds mirror clip_recorder.py's MAX_SECONDS_MIN/MAX (and swarm_flocking.py's
 # --record-max-s validation), so a bad value fails before the panes open.
 if ($RecordMaxSeconds -lt 1 -or $RecordMaxSeconds -gt 900) {
@@ -290,6 +321,8 @@ Write-Host ("[dji-flocking] config $Config -> drones=$Drones slow=$Slow gimbal=$
             "c_vm=$Cvm r0=$R0 scale=$Scale minSep=$MinSeparation identityCheck=$IdentityCheck " +
             "planeMode=$PlaneMode planeGain=$PlaneGain planeLeash=$PlaneLeash maxAlt=$MaxAlt " +
             "dObs=$DObs r0Obs=$R0Obs cObs=$CObs " +
+            "dShield=$DShield neighbourGap=$NeighbourGap neighbourDecel=$NeighbourDecel " +
+            "ellipseMaxExcess=$EllipseMaxExcess ellipseCap=$EllipseCap " +
             "httpPort=$HttpPort cmdPath=$CmdPathDesc airlink=$AirlinkDesc " +
             "linkScan=$LinkScan airlinkMode=$(if ($AirlinkMode) { $AirlinkMode } else { 'unchanged' }) recordDir=$RecordingDir recordMax=${RecordMaxSeconds}s")
 
@@ -354,6 +387,14 @@ if ($MaxAlt -ne 30.0)        { $PlaneArg += " --max-alt " + (Inv $MaxAlt) }
 $DObsArg  = if ($DObs -ne 5.0)  { " --d-obs " + (Inv $DObs) }   else { "" }
 $R0ObsArg = if ($R0Obs -ne 6.0) { " --r0-obs " + (Inv $R0Obs) } else { "" }
 $CObsArg  = if ($CObs -ne 4.3)  { " --c-obs " + (Inv $CObs) }   else { "" }
+# Stick shields (script defaults 10 m / 4 m / 1.5 m/s^2; 0 m turns one off).
+$ShieldArg = ""
+if ($DShield -ne 10.0)       { $ShieldArg += " --d-shield " + (Inv $DShield) }
+if ($NeighbourGap -ne 4.0)   { $ShieldArg += " --neighbour-gap " + (Inv $NeighbourGap) }
+if ($NeighbourDecel -ne 1.5) { $ShieldArg += " --neighbour-decel " + (Inv $NeighbourDecel) }
+# Obstacle ellipses (script defaults 5 m / 1.5; 0 m = footprints only).
+if ($EllipseMaxExcess -ne 5.0) { $ShieldArg += " --ellipse-max-excess " + (Inv $EllipseMaxExcess) }
+if ($EllipseCap -ne 1.5)     { $ShieldArg += " --ellipse-cap " + (Inv $EllipseCap) }
 
 # One-shot AirLink / camera-stream setup at startup (empty = send nothing,
 # leaving every link on DJI's own auto selection). NOTE: "send nothing" is not
@@ -379,7 +420,7 @@ if ($RecordMaxSeconds -ne 120.0)    { $RecordArg += " --record-max-s " + (Inv $R
 # office). Map tiles are fetched by the browser either way.
 $GuiArgs = if ($GeodataOffline) { " --offline" } else { "" }
 
-$FlockArgs = "$SlowArg$GimbalArg$HeadingArg$PlaneArg$CvmArg$R0Arg$ScaleArg$ImageStreamArg$DroneIPsArg$IdentityArg$MinSepArg$DObsArg$R0ObsArg$CObsArg$AirlinkArg$LinkScanArg$AirlinkModeArg$RecordArg"
+$FlockArgs = "$SlowArg$GimbalArg$HeadingArg$PlaneArg$CvmArg$R0Arg$ScaleArg$ImageStreamArg$DroneIPsArg$IdentityArg$MinSepArg$DObsArg$R0ObsArg$CObsArg$ShieldArg$AirlinkArg$LinkScanArg$AirlinkModeArg$RecordArg"
 
 # The readController pane sources the conda hook and activates this env
 # before launching the script. Edit if your miniconda lives elsewhere.

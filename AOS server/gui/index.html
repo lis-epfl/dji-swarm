@@ -692,6 +692,10 @@ function obstaclePopupHtml(ob) {
     bits.push(`outline shifted ${ob.aligned_m.toFixed(1)} m onto the LiDAR`);
   }
   if (bits.length) h += `<div class="op-meta">${bits.join(' · ')}</div>`;
+  if (shapesDoc && shapesDoc.ellipses && shapesDoc.ellipses[String(ob.id)]) {
+    h += '<div class="op-meta">Avoided as the dashed ellipse round it, so drones '
+       + 'flown at it slide round instead of stalling on a flat face</div>';
+  }
   if (isAuto && ob.survey && automapAvailable) {
     h += `<button class="op-act" onclick="editSurvey('${esc(ob.survey)}')">Edit buildings</button>`;
   }
@@ -727,6 +731,16 @@ function renderShapes(doc) {
       : L.rectangle([[ob.lat_min, ob.lon_min], [ob.lat_max, ob.lon_max]], style);
     r.bindPopup(() => obstaclePopupHtml(ob));
     shapesLayer.addLayer(r);
+    // The shape the swarm actually avoids, when it is the obstacle's
+    // ellipse rather than its footprint (a compact building: curved faces
+    // turn drones round it). Dashed, and not clickable, so the footprint
+    // underneath keeps its popup.
+    const ell = doc.ellipses && doc.ellipses[String(ob.id)];
+    if (Array.isArray(ell) && ell.length >= 3) {
+      shapesLayer.addLayer(L.polygon(ell, {
+        color: style.color, weight: 1.5, dashArray: '4 4', fill: false,
+        interactive: false, renderer: shapesRenderer }));
+    }
   }
   // Inspection facades: one wall of a footprint, kept for PLANAR. Amber so
   // they read as a different kind of thing from the keep-out shapes — a
@@ -1004,6 +1018,12 @@ function renderParams(o, dref, op) {
     rows.push(['Obstacle cutoff d_obs', fmtNum(op.d_obs_m) + ' m', false],
               ['Obstacle radius r0_obs', fmtNum(op.r0_obs_m) + ' m', false],
               ['Obstacle gain c_obs', fmtNum(op.c_obs), false]);
+    if (op.d_shield_m !== undefined) {
+      const off = v => (v > 0 ? fmtNum(v) + ' m' : 'off');
+      rows.push(['Stick shield range', off(op.d_shield_m), false],
+                ['Neighbour shield gap', off(op.neighbour_gap_m), false],
+                ['Ellipse max excess', off(op.ellipse_max_excess_m), false]);
+    }
   }
   grid.innerHTML = rows.map(([k, v, dyn]) =>
     `<span class="pk">${k}</span><span class="pv${dyn ? ' dyn' : ''}">${v}</span>`).join('');
@@ -1186,6 +1206,16 @@ function render(data) {
   // automatically built map of hundreds of buildings.
   if (data.shapes_sha !== undefined && data.shapes_sha !== renderedShapesSha) {
     fetchShapes();
+  } else if (shapesDoc && shapesDoc.ellipse_params) {
+    // The ellipses are drawn with the controller's settings; re-fetch once
+    // a controller reports different ones (or comes up after the page).
+    const op = (data.meta && data.meta.obstacle_params) || {};
+    const ep = shapesDoc.ellipse_params;
+    if (op.ellipse_max_excess_m !== undefined
+        && (op.ellipse_max_excess_m !== ep.max_excess_m
+            || op.ellipse_cap !== ep.cap)) {
+      fetchShapes();
+    }
   }
   if (data.shapes_notice && data.shapes_notice !== lastShapesNotice) {
     lastShapesNotice = data.shapes_notice;

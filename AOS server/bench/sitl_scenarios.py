@@ -67,9 +67,21 @@ BUILDING = [(-15.0, 25.0), (15.0, 25.0), (20.0, 35.0), (0.0, 45.0),
             (-20.0, 35.0)]              # footprint polygon: east
 FENCE = [(-60.0, -60.0), (-60.0, 60.0), (60.0, 60.0), (60.0, -60.0)]
 FAR_RECT = (-55.0, -50.0, -55.0, -50.0)  # added while swarming
+# A compact 8 m building west, 2 m off the start ring's centre line (the
+# bench's formation is exactly symmetric, and a drone dead on an obstacle's
+# axis has no side to slide to, ellipse or not). Small enough to be avoided
+# as its ellipse (a circle: 1.7 m past the walls), so flying west the swarm
+# must slide round it. As a flat-faced square it stalls a drone behind it.
+COMPACT = (-2.0, 6.0, -30.0, -22.0)
+# A point outside COMPACT's footprint but inside its ellipse: Start there
+# must be refused like a drone inside the footprint.
+IN_COMPACT_ELLIPSE = (2.0, -21.0)
 # Seconds of full stick after the leading drones enter the avoidance radius:
 # without avoidance a 3 m/s formation would then be ~3 m inside the obstacle.
 OBSTACLE_PUSH_S = 3.0
+# With the stick shields on, the closest any drone may come to the obstacle
+# it is pushed at (measured ~2.7 m; ~1.3 m with the obstacle shield removed).
+OBSTACLE_SHIELD_FLOOR_M = 2.0
 SITL_RUN = os.path.join(AOS, "bench", "sitl_run.py")
 
 # Lines that mean something went wrong inside a child, whatever the scenario.
@@ -314,6 +326,18 @@ def scenario_flight(run_dir, n_override=None):
     rep.note("operator config: %d drones, args %s" % (n, " ".join(args) or "(defaults)"))
 
     r0_obs = float(flag_value(args, "--r0-obs", 6.0))
+    # Both stick shields on (the defaults) = a full-stick obstacle push must
+    # end WITHOUT the min-separation stop the formation used to pile into.
+    shields = (float(flag_value(args, "--d-shield", source_constant(
+        "swarm_flocking.py", "DEFAULT_D_SHIELD_M"))) > 0
+        and float(flag_value(args, "--neighbour-gap", source_constant(
+            "swarm_flocking.py", "DEFAULT_NEIGHBOUR_GAP_M"))) > 0)
+    # Obstacle ellipses on: the compact building must be flown round, and
+    # Start refused inside its ellipse. Needs the shields too (the slide
+    # comes from the obstacle shield leaving the tangential stick).
+    ellipses = shields and float(flag_value(
+        args, "--ellipse-max-excess", source_constant(
+            "olfati_saber.py", "DEFAULT_ELLIPSE_MAX_EXCESS_M"))) >= 2.0
     stitch_offset = float(flag_value(args, "--stitch-offset", 30.0))
     # The image stream always runs, into a private section (sitl_run
     # --feed-map): tested even while Unity holds the real one, and Unity
@@ -384,7 +408,7 @@ def scenario_flight(run_dir, n_override=None):
     stub = StubCtl(p_ctl)
     joy = Joystick(p_joy)
     base = "http://127.0.0.1:%d" % p_http
-    tw = {}
+    tw = {"shields": shields, "ellipses": ellipses}
     try:
         _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                      use_mqtt, min_sep, max_alt, slow, image_stream, rec,
@@ -578,6 +602,12 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                          "label": "bench building", "source": "bench"})
     rep.check(st == 200 and r and r.get("ok"), "add_building failed: %s %s"
               % (st, r))
+    la1, lo1 = latlon(COMPACT[0], COMPACT[2])
+    la2, lo2 = latlon(COMPACT[1], COMPACT[3])
+    st, r = _post(base, {"action": "add_obstacle", "lat1": la1, "lon1": lo1,
+                         "lat2": la2, "lon2": lo2, "label": "bench compact"})
+    rep.check(st == 200 and r and r.get("ok"), "add_obstacle (compact) "
+              "failed: %s %s" % (st, r))
     st, r = _post(base, {"action": "set_geofence",
                          "vertices": [list(latlon(*p)) for p in FENCE]})
     rep.check(st == 200 and r and r.get("ok"), "set_geofence failed: %s %s"
@@ -585,7 +615,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     _watch(stub, fence=True)
     synced = wait_until(lambda: (_telemetry(base) or {}).get(
         "shapes_sync", {}).get("state") == "synced" and
-        (_meta(base).get("shapes_counts") or {}).get("obstacles") == 2, 6.0)
+        (_meta(base).get("shapes_counts") or {}).get("obstacles") == 3, 6.0)
     rep.check(synced, "controller never loaded the GUI's shapes (sync state "
               "%s)" % ((_telemetry(base) or {}).get("shapes_sync")))
 
@@ -605,8 +635,12 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     udp_send(p_cmd, json.dumps({"action": "start", "shapes_sha": "0" * 16}))
     rep.check(_refusal(base, "START_REFUSED_SHAPES", t),
               "controller armed with a shapes sha that is not the file's")
-    for label, (tn, te) in (("rectangle", ((RECT[0] + RECT[1]) / 2, 0.0)),
-                            ("building footprint", (0.0, 35.0))):
+    gate_points = [("rectangle", ((RECT[0] + RECT[1]) / 2, 0.0)),
+                   ("building footprint", (0.0, 35.0))]
+    if tw.get("ellipses"):
+        gate_points.append(("compact building's avoidance ellipse (outside "
+                            "its footprint)", IN_COMPACT_ELLIPSE))
+    for label, (tn, te) in gate_points:
         stub.call("teleport", id=1, n=tn, e=te)
         time.sleep(0.6)
         t = time.time()
@@ -651,11 +685,13 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     # -------------------------------------------------------- obstacles
     # Full stick at each obstacle until the leading drones are inside the
     # avoidance radius, then OBSTACLE_PUSH_S more: without avoidance the
-    # formation flies on rigidly and ends up metres inside. With it, the
-    # front drones stop and the rest keep closing on them (the stick is the
-    # same for every drone; only the front ones feel the wall), so a long
-    # push can end in the min-separation failsafe. That stop is the failsafe
-    # working and is accepted here; intrusion is checked either way.
+    # formation flies on rigidly and ends up metres inside. With the stick
+    # shields on (the default), the front drones lose the stick into the
+    # obstacle and the rest are held back behind them, so the swarm must stop
+    # in formation: a min-separation stop there FAILS. With a shield turned
+    # off, the rest keep closing on the front row (the stick is the same for
+    # every drone; only the front ones feel the wall), and that failsafe stop
+    # is accepted. Intrusion is checked either way.
     # The formation is then reset to its start layout while held.
     for phase_name, shape, stick, axis in (
             ("fly east at building", "building", {"ly": 1.0}, 1),
@@ -690,8 +726,22 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                   "%s: closest approach %s m, never inside the %.1f m "
                   "avoidance radius - this step tested nothing"
                   % (phase_name, close, r0_obs))
+        # The obstacle shield takes the stick away before the repulsion has
+        # to fight it, so the front row stops farther out: ~2.7 m with it,
+        # ~1.3 m without on the kinematic replica (the neighbour shield alone
+        # still keeps the formation apart, so only this distance shows it).
+        if tw.get("shields"):
+            rep.check(close is None or close >= OBSTACLE_SHIELD_FLOOR_M,
+                      "%s: closest approach %.2f m - the obstacle stick "
+                      "shield should stop the front drones at least %.1f m "
+                      "out" % (phase_name, close, OBSTACLE_SHIELD_FLOOR_M))
         if not _meta(base).get("swarming"):
             why = ctl.find(r"\[FAILSAFE\]", m)
+            rep.check(not tw.get("shields"), "%s: the stick shields are on, "
+                      "yet the formation compressed against the obstacle "
+                      "until swarming stopped (%s)" % (
+                          phase_name, why[0].strip() if why else
+                          _meta(base).get("start_refused")))
             if rep.check(why and "drones" in why[0], "swarming stopped during "
                          "'%s', and not by the min-separation failsafe: %s"
                          % (phase_name, why[0].strip() if why else
@@ -699,6 +749,42 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                 rep.note("%s: the formation compressed against the obstacle "
                          "until the min-separation failsafe stopped it (%s)"
                          % (phase_name, why[0].strip()))
+        _check_bounds(rep, p, max_alt, slow)
+        _reset_formation(rep, stub, base, pts, "%s reset" % phase_name)
+
+    # Full stick west at the compact building: avoided as its ellipse, the
+    # drones that meet it must slide round it and the whole formation get
+    # past. Avoided as a flat-faced square, the drone behind it stalls there
+    # (kinematic replica: formation stretched to 31 m, one drone left behind).
+    if tw.get("ellipses"):
+        phase_name = "fly west past compact building"
+        stub.call("mark", name=phase_name)
+        rep.phase(phase_name)
+        m = ctl.mark()
+        joy.set(ly=-1.0)
+        far_side = COMPACT[2] - 1.0
+        passed = wait_until(lambda: all(
+            s["e"] < far_side for s in stub.state().values())
+            or not _meta(base).get("swarming"), 30.0)
+        joy.set(ly=0.0)
+        time.sleep(1.5)
+        p = stub.phase()
+        lag = max(s["e"] for s in stub.state().values())
+        rep.check(passed and lag < far_side, "%s: a drone never got past it "
+                  "(the last is at east %.1f m, the far side at %.1f m) - "
+                  "stalled on a flat face" % (phase_name, lag, COMPACT[2]))
+        rep.check(not p["intrusions"], "%s: drones entered an obstacle: %s"
+                  % (phase_name, p["intrusions"]))
+        close = (p["closest"].get("rect1") or [None])[0]
+        rep.check(close is not None and close < r0_obs,
+                  "%s: closest approach %s m, never inside the %.1f m "
+                  "avoidance radius - this step tested nothing"
+                  % (phase_name, close, r0_obs))
+        if not _meta(base).get("swarming"):
+            why = ctl.find(r"\[FAILSAFE\]", m)
+            rep.fail("%s: swarming stopped (%s)" % (
+                phase_name, why[0].strip() if why else
+                _meta(base).get("start_refused")))
         _check_bounds(rep, p, max_alt, slow)
         _reset_formation(rep, stub, base, pts, "%s reset" % phase_name)
 
@@ -729,7 +815,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
               "failed: %s %s" % (st, r))
     _watch(stub, fence=True, far=True)
     rep.check(wait_until(lambda: (_meta(base).get("shapes_counts") or {}).get(
-        "obstacles") == 3 and (_telemetry(base) or {}).get(
+        "obstacles") == 4 and (_telemetry(base) or {}).get(
         "shapes_sync", {}).get("state") == "synced", 5.0),
         "an obstacle added while swarming never reached the controller")
     time.sleep(4.0)
@@ -1071,8 +1157,10 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
 
 
 def _watch(stub, fence, far=False):
+    # Watched rects are named by position: rect0 RECT, rect1 COMPACT, rect2
+    # FAR_RECT.
     polys = {"building": [list(p) for p in BUILDING]}
-    rects = [list(RECT)] + ([list(FAR_RECT)] if far else [])
+    rects = [list(RECT), list(COMPACT)] + ([list(FAR_RECT)] if far else [])
     stub.call("watch", rects=rects, polys=polys,
               fence=[list(p) for p in FENCE] if fence else None)
 
@@ -1165,7 +1253,9 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs, tw):
             rep.fail("drones inside an obstacle in phase '%s': %s"
                      % (p["name"], p["intrusions"]))
     # Closest any pair may come, per phase. Nothing should bring drones
-    # together in most phases. A full-stick obstacle push may compress the
+    # together in most phases. With the stick shields on, a full-stick
+    # obstacle push holds pairs near the neighbour gap (4 m by default; ~3.8 m
+    # measured here). With one off, the push may compress the
     # formation into the min-separation failsafe, which trips late (5 Hz
     # telemetry) and brakes over ~0.7 m, so there only a near-collision fails.
     floor = dict.fromkeys(
@@ -1173,7 +1263,8 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs, tw):
          "plane on", "plane off", "gimbal and clip", "gps dropout",
          "frozen telemetry", "rc outage", "after rc outage"), 1.5)
     floor.update(dict.fromkeys(("fly east at building", "fly north at wall"),
-                               0.5))
+                               2.5 if tw.get("shields") else 0.5))
+    floor["fly west past compact building"] = 2.5
     for p in stats.get("phases", []):
         if p["name"] in floor and p["min_sep"]:
             d, a, b = p["min_sep"]
