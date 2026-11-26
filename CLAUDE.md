@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**Response language:** write all responses in ASD-STE100 Simplified Technical English. Use
+the approved words with their approved meanings only. Technical names (file, function, flag
+and parameter names, part names) are permitted. Write short sentences: 20 words maximum in a
+procedure and 25 words maximum in a description. Put one topic in each paragraph and one
+instruction in each sentence. Use the active voice and the imperative for instructions. Do
+not omit articles ("the", "a"). This applies to every response, also to summaries and
+status reports.
+
 **Task list:** open work lives in [`TODO.md`](TODO.md). Read it before starting a task, and
 tick or update the matching item in the same change that completes or advances it.
 
