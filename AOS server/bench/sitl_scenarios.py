@@ -18,11 +18,17 @@ flight    The operator's flocking.config.psd1 (via dji-flocking.ps1
           stale sha, a drone inside a rectangle or a footprint, two server
           slots on one RC), full stick into a building footprint and a
           rectangle (closest approach proven, intrusion checked in every
-          phase), a map edit while swarming, the three heading modes with
-          point-inwards and the demostitch fan, the vertical plane, a clip
-          (pose bearing from heading, not the slipping gimbal_yaw), the
-          gimbal, the geofence's soft push and a breach (the breached drone
-          leaves the flock), a lost GPS fix and a frozen feed with the stick
+          phase), full stick past a compact building that is avoided as its
+          ellipse, off its axis and (with the slide on) dead on it, a map
+          edit while swarming, the three heading modes with point-inwards
+          and the demostitch fan, in convex-hull mode a drone left alone in
+          the flock (it gets the yaw stick) and the look-direction gap fill,
+          the vertical plane, a clip (pose bearing from heading, not the
+          slipping gimbal_yaw), the gimbal, the geofence's soft push with
+          the obstacle force's damping and a breach (the breached drone
+          leaves the flock, and the swarm law's centroid), the damper and
+          hollow-core terms in the flight log, a lost GPS fix and a frozen
+          feed with the stick
           held (the dropped drone must brake), an RC outage and reconnect,
           joystick loss mid-manoeuvre (neutral sticks, then STOP), the
           min-separation stop on a non-adjacent pair, two re-cross-wired
@@ -32,7 +38,9 @@ rotation  The GUI "Rotation check" on the server command path: refused while
           two drones are too close, then one aircraft flying its commands
           rotated 90 deg and one with N/E swapped.
 limits    Bench-owned settings the operator's config may never exercise:
-          --slow and the --max-alt ceiling, on the server command path.
+          --slow and the --max-alt ceiling, on the server command path, and
+          a vertical-plane wall flown into that ceiling with the climb stick
+          held (it must keep its shape).
 joystick  joystick_controller.py: VS toggle, stick response, the s2 LAND
           edge, and a clean shutdown.
 
@@ -80,9 +88,38 @@ IN_COMPACT_ELLIPSE = (2.0, -21.0)
 # without avoidance a 3 m/s formation would then be ~3 m inside the obstacle.
 OBSTACLE_PUSH_S = 3.0
 # With the stick shields on, the closest any drone may come to the obstacle
-# it is pushed at (measured ~2.7 m; ~1.3 m with the obstacle shield removed).
+# it is pushed at (measured 3.3-3.4 m). Since the obstacle force got its own
+# damping (2026-11-26) the drones also stop outside this floor with the
+# obstacle shield removed, so the shield itself is checked on the logged
+# stick (_check_law_log): this floor now only catches a missing force.
 OBSTACLE_SHIELD_FLOOR_M = 2.0
+# The compact building as the controller avoids it: the smallest ellipse round
+# a square is its circumscribed circle.
+COMPACT_C = ((COMPACT[0] + COMPACT[1]) / 2.0, (COMPACT[2] + COMPACT[3]) / 2.0)
+COMPACT_R = math.hypot(COMPACT[1] - COMPACT[0], COMPACT[3] - COMPACT[2]) / 2.0
+# Flock-membership probe (see _membership_probe): how far the probe drone
+# stands off the ellipse, and how far the flock's centroid track passes on
+# either side of it (one side with the fenced-out drone counted, the other
+# without). The split rule's tie band is 0.1 x the ellipse's half-width
+# (0.57 m here) and its aim limit 0.6 x (3.4 m).
+PROBE_STANDOFF_M = 3.5
+PROBE_TRACK_M = 1.6
+# Where a fenced-out drone is put for that probe, and where a drone is parked
+# while the others are staged: both clear of every shape on the map.
+PROBE_OUT_E = -45.0
+PARK_NE = (-45.0, 20.0)
+# Yaw stick used to turn a lone drone and to rotate the hull command frame
+# (yaw_stick_rate: about 21 deg/s at 0.7 with expo 0.5).
+HULL_YAW_STICK = 0.7
+# The obstacle-damping probe: a drone is put this far inside the geofence's
+# east edge, standing still, while its telemetry reports this speed (m/s)
+# toward the fence.
+FENCE_PROBE_DEPTH_M = 2.5
+DAMPING_PROBE_MPS = 2.0
 SITL_RUN = os.path.join(AOS, "bench", "sitl_run.py")
+# The controller and the GUI stop themselves after this long (a scenario that
+# hangs must not outlive the bench's 300 s timeout).
+FLIGHT_MAX_S = 285
 
 # Lines that mean something went wrong inside a child, whatever the scenario.
 ERROR_PATTERNS = (
@@ -132,6 +169,11 @@ def bearing(dn, de):
 
 def angdiff(a, b):
     return abs(((a - b + 180.0) % 360.0) - 180.0)
+
+
+def wrap180(a):
+    """Signed angle in [-180, 180): + = clockwise, as compass headings."""
+    return ((a + 180.0) % 360.0) - 180.0
 
 
 class Joystick(object):
@@ -298,13 +340,15 @@ def csv_rows(path):
 
 # ------------------------------------------------------- scenario: flight
 
-def scenario_flight(run_dir, n_override=None):
+def scenario_flight(run_dir, n_override=None, launcher_extra=()):
     rep = Report("sitl_flight")
     rep.phase("config")
     # The operator's real launch command line, so the simulated flight uses
-    # the tuned values the field will use.
+    # the tuned values the field will use. launcher_extra (--launcher-args)
+    # adds launcher parameters on top of the config, to try the flight
+    # under other settings without touching flocking.config.psd1.
     try:
-        cmds = launcher_args("dji-flocking.ps1")
+        cmds = launcher_args("dji-flocking.ps1", extra=launcher_extra)
         script, args = split_command(cmds["flocking"])
         rep.check(script == "swarm_flocking.py",
                   "dji-flocking.ps1 launches %r, expected swarm_flocking.py"
@@ -339,6 +383,11 @@ def scenario_flight(run_dir, n_override=None):
         args, "--ellipse-max-excess", source_constant(
             "olfati_saber.py", "DEFAULT_ELLIPSE_MAX_EXCESS_M"))) >= 2.0
     stitch_offset = float(flag_value(args, "--stitch-offset", 30.0))
+    # The swarm law's settings as the command line asks for them. Their
+    # values are provisional, so every check below reads them here and adapts.
+    law = _law_settings(args)
+    rep.note("law settings asked for: %s" % ", ".join(
+        "%s %g" % kv for kv in sorted(law.items())))
     # The image stream always runs, into a private section (sitl_run
     # --feed-map): tested even while Unity holds the real one, and Unity
     # never sees the bench's frames.
@@ -391,7 +440,7 @@ def scenario_flight(run_dir, n_override=None):
         ctl_args.append("--image-stream")
 
     gui = Proc("gui", [sys.executable, SITL_RUN, "swarm_gui", "--stop-port",
-                       str(p_stop_g), "--max-s", "240", "--",
+                       str(p_stop_g), "--max-s", str(FLIGHT_MAX_S), "--",
                        "--http-port", str(p_http), "--udp-port", str(p_feed),
                        "--cmd-port", str(p_cmd), "--shapes-file", shapes,
                        "--footprint-cache",
@@ -401,14 +450,19 @@ def scenario_flight(run_dir, n_override=None):
                os.path.join(run_dir, "gui.log"))
     ctl = Proc("controller", [sys.executable, SITL_RUN, "swarm_flocking",
                               "--fleet", fleet_path, "--stop-port",
-                              str(p_stop_c), "--max-s", "240"]
+                              str(p_stop_c), "--max-s", str(FLIGHT_MAX_S)]
               + (["--mqtt-port", str(p_mqtt)] if use_mqtt else [])
               + ["--feed-map", feed_map, "--"] + ctl_args,
                os.path.join(run_dir, "controller.log"))
     stub = StubCtl(p_ctl)
     joy = Joystick(p_joy)
     base = "http://127.0.0.1:%d" % p_http
-    tw = {"shields": shields, "ellipses": ellipses}
+    tw = {"shields": shields, "ellipses": ellipses, "law": law,
+          # The slide only acts on obstacles that are avoided as ellipses.
+          "slide": ellipses and law["slide"] > 0,
+          "damper": law["c_damp"] > 0 and law["d_damp"] > 0,
+          "core": law["c_core"] > 0 and n >= 3,
+          "min_sep": min_sep}
     try:
         _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                      use_mqtt, min_sep, max_alt, slow, image_stream, rec,
@@ -441,11 +495,77 @@ def scenario_flight(run_dir, n_override=None):
         ctl.kill()
         gui.kill()
     _flight_postflight(rep, n, ctl, gui, fleet, logs, tw)
-    return rep.finish("%d-drone flight: gates, rect + footprint obstacles, "
-                      "heading modes, plane, clip pose, fence, GPS loss, "
-                      "frozen feed, RC outage, joystick loss, min-sep, GUI "
-                      "Stop, remap, shutdown all OK%s"
-                      % (n, "" if use_mqtt else " (server command path)"))
+    return rep.finish("%d-drone flight: gates, rect + footprint + ellipse "
+                      "obstacles%s, heading modes, lone hull drone%s, plane, "
+                      "clip pose, fence, law terms%s, GPS loss, frozen feed, "
+                      "RC outage, joystick loss, min-sep, GUI Stop, remap, "
+                      "shutdown all OK%s"
+                      % (n, " (slide, dead on)" if tw["slide"] else "",
+                         ", gap fill" if law["look_gap_shift"] > 0 else "",
+                         ", flock membership" if "membership" in tw else "",
+                         "" if use_mqtt else " (server command path)"))
+
+
+def _law_settings(args):
+    """The swarm law's settings the controller's command line asks for: the
+    flag when the launcher passes it, else the script's own default."""
+    def val(flag, filename, const):
+        return float(flag_value(args, flag, source_constant(filename, const)))
+    return {
+        "c2_beta": val("--c2-beta", "swarm_law.py", "DEFAULT_C2_BETA"),
+        "max_obs": val("--max-obs", "swarm_law.py", "DEFAULT_MAX_OBS"),
+        "c_damp": val("--c-damp", "swarm_law.py", "DEFAULT_C_DAMP"),
+        "d_damp": val("--d-damp", "swarm_law.py", "DEFAULT_D_DAMP_M"),
+        "c_core": val("--c-core", "swarm_law.py", "DEFAULT_C_CORE"),
+        "slide": val("--slide-head-on", "swarm_law.py",
+                     "DEFAULT_SLIDE_HEAD_ON"),
+        "look_gap_shift": val("--look-gap-shift", "swarm_flocking.py",
+                              "DEFAULT_LOOK_GAP_SHIFT_DEG"),
+    }
+
+
+def _check_law_banner(rep, ctl, law):
+    """The controller prints the law's settings from the objects its loop
+    uses (not from its arguments). They must be the ones asked for: a setting
+    that never reaches ObstacleAvoidance / LawSettings / run() shows here."""
+    import re
+
+    def num(text):
+        return float(text) if text else 0.0
+
+    def same(got, want, what, flag):
+        rep.check(abs(got - want) < 0.006, "the control loop runs %s %g, the "
+                  "command line asks for %g (%s does not reach the law)"
+                  % (what, got, want, flag))
+    line = (ctl.find(r"^\s*Obstacle force: ") or [""])[0]
+    m = re.search(r"Obstacle force: (?:damping ([-+.\deE]+)|no damping)"
+                  r"(?:, ceiling ([-+.\deE]+) m/s|, no ceiling)", line)
+    if rep.check(m, "no 'Obstacle force:' line in the controller's banner "
+                 "(%r)" % line.strip()):
+        same(num(m.group(1)), law["c2_beta"], "obstacle damping", "--c2-beta")
+        same(num(m.group(2)), law["max_obs"], "an obstacle-force ceiling of",
+             "--max-obs")
+    line = (ctl.find(r"^\s*Swarm law: ") or [""])[0]
+    m = re.search(r"Swarm law: damper (?:OFF|([.\d]+) within ([.\d]+) m), "
+                  r"hollow core (?:OFF|ON \(gain ([.\d]+)\)), slide round "
+                  r"ellipses (?:OFF|ON \(head-on ([.\d]+)\))", line)
+    if rep.check(m, "no 'Swarm law:' line in the controller's banner (%r)"
+                 % line.strip()):
+        on = law["c_damp"] > 0 and law["d_damp"] > 0
+        same(num(m.group(1)), law["c_damp"] if on else 0.0, "a damper gain of",
+             "--c-damp")
+        same(num(m.group(2)), law["d_damp"] if on else 0.0,
+             "a damper range of", "--d-damp")
+        same(num(m.group(3)), law["c_core"], "a hollow-core gain of",
+             "--c-core")
+        same(num(m.group(4)), law["slide"], "a slide head-on fraction of",
+             "--slide-head-on")
+    line = (ctl.find(r"^\s*Hull look-direction gap fill: ") or [""])[0]
+    m = re.search(r"gap fill: (?:OFF|up to ([-+.\deE]+) deg)", line)
+    if rep.check(m, "no 'Hull look-direction gap fill:' line in the "
+                 "controller's banner (%r)" % line.strip()):
+        same(num(m.group(1)), law["look_gap_shift"], "a look-gap shift of",
+             "--look-gap-shift")
 
 
 def strip_flags(args, takes):
@@ -550,6 +670,341 @@ def _reset_formation(rep, stub, base, pts, mark):
     time.sleep(0.5)
 
 
+def _fly_west_past_compact(rep, stub, base, ctl, joy, phase_name, r0_obs,
+                           max_alt, slow, stalled):
+    """Full stick west at the compact building until every drone is past it
+    (or 30 s): all must get past, none through it, and swarming must not
+    stop."""
+    stub.call("mark", name=phase_name)
+    rep.phase(phase_name)
+    m = ctl.mark()
+    t0 = time.time()
+    joy.set(ly=-1.0)
+    far_side = COMPACT[2] - 1.0
+    passed = wait_until(lambda: all(
+        s["e"] < far_side for s in stub.state().values())
+        or not _meta(base).get("swarming"), 30.0)
+    took = time.time() - t0
+    joy.set(ly=0.0)
+    time.sleep(1.5)
+    p = stub.phase()
+    lag = max(s["e"] for s in stub.state().values())
+    rep.check(passed and lag < far_side, "%s: a drone never got past it "
+              "(the last is at east %.1f m, the far side at %.1f m) - %s"
+              % (phase_name, lag, COMPACT[2], stalled))
+    rep.check(not p["intrusions"], "%s: drones entered an obstacle: %s"
+              % (phase_name, p["intrusions"]))
+    close = (p["closest"].get("rect1") or [None])[0]
+    rep.check(close is not None and close < r0_obs,
+              "%s: closest approach %s m, never inside the %.1f m "
+              "avoidance radius - this step tested nothing"
+              % (phase_name, close, r0_obs))
+    if not _meta(base).get("swarming"):
+        why = ctl.find(r"\[FAILSAFE\]", m)
+        rep.fail("%s: swarming stopped (%s)" % (
+            phase_name, why[0].strip() if why else
+            _meta(base).get("start_refused")))
+    _check_bounds(rep, p, max_alt, slow)
+    rep.note("%s: all past after %.1f s, closest approach %s m, closest "
+             "pair %s m" % (phase_name, took, close,
+                            (p.get("min_sep") or ["?"])[0]))
+    return t0, t0 + took
+
+
+def _settled_headings(stub, ids, timeout=7.0, still_deg=1.0):
+    """Wait until none of `ids` has turned more than still_deg in 0.8 s (or
+    the timeout), and return every drone's true heading."""
+    deadline = time.time() + timeout
+    prev = stub.state()
+    while True:
+        time.sleep(0.8)
+        cur = stub.state()
+        if (all(angdiff(cur[d]["hdg"], prev[d]["hdg"]) <= still_deg
+                for d in ids) or time.time() >= deadline):
+            return {d: cur[d]["hdg"] for d in cur}
+        prev = cur
+
+
+def _look_gap(base):
+    return _meta(base).get("look_gap") or {}
+
+
+def _lone_hull_drone(rep, stub, base, ctl, joy, n, tw):
+    """Convex-hull heading with every other drone out of the flock (no GPS
+    fix): the one left has no hull, so after LONE_HULL_AFTER_S it gets the
+    yaw stick. It first turns its nose on to the command frame (the frame is
+    not snapped to the drone), then follows the stick. When the others are
+    back the hull rule takes over again."""
+    stub.call("mark", name="lone hull drone")
+    rep.phase("lone drone in hull mode")
+    boundary = _meta(base).get("hull_boundary") or []
+    # The command frame was seeded with the swarm's mean heading when hull
+    # mode came on, and the yaw stick has not moved since.
+    frame = tw.get("frame_yaw", 0.0)
+    s = stub.state()
+    # A hull drone, so the hull rule has a heading for it once the rest are
+    # back (an interior drone just holds whatever heading it has); the one
+    # facing nearest the frame, so its swing on to the frame is short.
+    k = (min(boundary, key=lambda d: angdiff(s[d]["hdg"], frame))
+         if boundary else n)
+    others = [d for d in range(1, n + 1) if d != k]
+    m = ctl.mark()
+    for d in others:
+        stub.call("nofix", id=d, s=25.0)
+    lone = wait_until(lambda: _meta(base).get("hull_lone") == k, 5.0)
+    rep.check(lone, "drone %d, alone in the flock in convex-hull mode, was "
+              "never given the yaw stick (hull_lone=%r)"
+              % (k, _meta(base).get("hull_lone")))
+    on_frame = _settled_headings(stub, [k], timeout=6.0)[k]
+    rep.check(angdiff(on_frame, frame) <= 10.0, "the lone drone %d faces "
+              "%.0f deg; alone in convex-hull mode it must turn its nose on "
+              "to the command frame (%.0f deg)" % (k, on_frame, frame))
+    s0 = stub.state()
+    joy.set(az=HULL_YAW_STICK)
+    time.sleep(2.5)
+    joy.set(az=0.0)
+    s1 = stub.state()
+    turned = wrap180(s1[k]["hdg"] - s0[k]["hdg"])
+    # ~21 deg/s for 2.5 s; the lone branch removed, it holds its heading.
+    rep.check(turned > 25.0, "the yaw stick turned the lone drone %d by "
+              "%.0f deg in 2.5 s (about 50 expected, clockwise): alone in "
+              "convex-hull mode it does not follow the stick" % (k, turned))
+    rep.note("lone hull drone %d: on the command frame within %.1f deg, "
+             "then %+.0f deg with the yaw stick in 2.5 s (needs > +25)"
+             % (k, angdiff(on_frame, frame), turned))
+    held = max(angdiff(s1[d]["hdg"], s0[d]["hdg"]) for d in others)
+    rep.check(held < 3.0, "a drone with no GPS fix turned %.0f deg while "
+              "the lone drone had the yaw stick (it must be braked)" % held)
+    rep.check(ctl.find(r"\[heading\] drone %d is alone in the flock" % k, m),
+              "the controller never said drone %d was alone" % k)
+    for d in others:
+        stub.call("nofix", id=d, s=0.0)
+    back = wait_until(lambda: _meta(base).get("hull_lone") is None
+                      and len(_meta(base).get("hull_boundary") or []) >= 3,
+                      6.0)
+    rep.check(back, "the hull rule did not take over again when the other "
+              "drones were back (hull_lone=%r, boundary=%r)"
+              % (_meta(base).get("hull_lone"),
+                 _meta(base).get("hull_boundary")))
+    rep.check(_meta(base).get("swarming"), "losing every drone but one "
+              "stopped the swarm")
+    tw["lone"] = k
+
+
+def _hull_outward(rep, stub, base, what, tol=35.0):
+    """Every hull drone must face outward from the centroid, within tol."""
+    s = stub.state()
+    cn, ce = _centroid(s)
+    for d in _meta(base).get("hull_boundary") or []:
+        out = bearing(s[d]["n"] - cn, s[d]["e"] - ce)
+        rep.check(angdiff(s[d]["hdg"], out) < tol,
+                  "%s: hull drone %d faces %.0f deg, outward is %.0f"
+                  % (what, d, s[d]["hdg"], out))
+
+
+def _hull_rule_targets(stub):
+    """{drone: heading the plain hull rule asks for, or None} for the TRUE
+    positions: heading_convexhull itself, with no gap fill and no filter."""
+    from heading_convexhull import ConvexHullHeading
+    return ConvexHullHeading(target_filter_s=0.0).update(
+        {d: (v["n"], v["e"]) for d, v in stub.state().items()}, 0.05)
+
+
+def _hull_rule(rep, stub, what, tol=5.0):
+    """Every hull drone must sit on the plain hull rule's heading."""
+    want = _hull_rule_targets(stub)
+    s = stub.state()
+    for d, target in sorted(want.items()):
+        if target is not None:
+            rep.check(angdiff(s[d]["hdg"], target) <= tol,
+                      "%s: hull drone %d faces %.0f deg, the hull rule asks "
+                      "for %.0f" % (what, d, s[d]["hdg"], target))
+
+
+def _gap_fill(rep, stub, base, joy, n, tw, h0):
+    """The look-direction gap fill. h0 are the headings the plain hull rule
+    settled on (cameras down: no look direction). With the cameras forward,
+    the yaw stick rotates the command frame until its forward direction lies
+    between two hull drones' headings: exactly that pair must turn toward it,
+    by the shift the controller publishes. Rotated on to a drone's heading,
+    the pair must return."""
+    stub.call("mark", name="look gap")
+    rep.phase("hull look-direction gap fill")
+    shift_max = tw["law"]["look_gap_shift"]
+    coverage = source_constant("swarm_flocking.py", "LOOK_GAP_COVERAGE_DEG")
+    off = _look_gap(base)
+    rep.check(not off.get("on") and not off.get("shift_deg"),
+              "the gap fill is on with the cameras pointing down (%s)" % off)
+    hull = sorted(_meta(base).get("hull_boundary") or [])
+    widest = off.get("max_gap_deg") or 0.0
+    # The largest turn this formation can ask for: the look direction in the
+    # middle of the widest gap between hull headings.
+    best = min(max(widest / 2.0 - coverage, 0.0), shift_max)
+    if not rep.check(len(hull) >= 3 and best >= 4.0, "the hull (%s, widest "
+                     "heading gap %.0f deg) leaves the gap fill nothing to "
+                     "turn - this step tested nothing" % (hull, widest)):
+        return
+    _post(base, {"action": "gimbal", "value": -10})
+    rep.check(wait_until(lambda: _look_gap(base).get("on"), 3.0),
+              "the gap fill never came on with the cameras forward and "
+              "--look-gap-shift %g (%s)" % (shift_max, _look_gap(base)))
+    # Rotate the frame into a gap. The feed is 5 Hz and the frame turns
+    # ~21 deg/s, so it coasts a few degrees past the trigger: still well
+    # inside the gap's middle band.
+    joy.set(az=HULL_YAW_STICK)
+    wait_until(lambda: (_look_gap(base).get("shift_deg") or 0.0)
+               >= 0.7 * best, 8.0, step=0.05)
+    joy.set(az=0.0)
+    time.sleep(0.6)
+    lg = _look_gap(base)
+    s = lg.get("shift_deg") or 0.0
+    pair = lg.get("pair") or []
+    if not rep.check(lg.get("on") and len(pair) == 2 and s >= 4.0
+                     and all(d in hull for d in pair),
+                     "rotating the command frame never put its forward "
+                     "direction in a gap the fill acts on (look_gap=%s, up "
+                     "to %.0f deg expected here)" % (lg, best)):
+        return
+    now = _settled_headings(stub, hull, timeout=6.0)
+    rule = _hull_rule_targets(stub)
+    want = {pair[0]: s, pair[1]: -s}
+    turns = {d: wrap180(now[d] - h0[d]) for d in hull}
+    for d in hull:
+        if rule.get(d) is None:
+            continue
+        # Off the plain hull rule's heading by exactly the published turn
+        # (the heading hold rests anywhere within its 1.5 deg deadband).
+        off_rule = wrap180(now[d] - rule[d])
+        if d in want:
+            rep.check(abs(off_rule - want[d]) <= 3.5, "gap fill: drone %d of "
+                      "the pair %s is %+.1f deg off its hull heading, "
+                      "%+.1f expected (toward the look direction)"
+                      % (d, pair, off_rule, want[d]))
+        else:
+            rep.check(abs(off_rule) <= 3.5, "gap fill: hull drone %d is not "
+                      "in the pair %s, yet it is %+.1f deg off its hull "
+                      "heading (it turned %+.1f)"
+                      % (d, pair, off_rule, turns[d]))
+    rep.note("gap fill: pair %s turned %s deg (published shift %.1f, widest "
+             "gap %.0f deg)" % (pair, ", ".join(
+                 "%+.1f" % turns[d] for d in pair), s, widest))
+    tw["gap_fill"] = (pair, s)
+    # On to a drone's heading: nothing to fill, the pair goes back.
+    joy.set(az=HULL_YAW_STICK)
+    zero = wait_until(lambda: (lambda g: g.get("on") and
+                               g.get("shift_deg") == 0.0)(_look_gap(base)),
+                      8.0, step=0.05)
+    joy.set(az=0.0)
+    if rep.check(zero, "rotating the command frame on to a hull drone's "
+                 "heading never brought the gap-fill shift back to 0 (%s)"
+                 % _look_gap(base)):
+        back = _settled_headings(stub, hull, timeout=6.0)
+        rule = _hull_rule_targets(stub)
+        on_rule = [d for d in hull if rule.get(d) is not None]
+        worst = max(on_rule, key=lambda d: angdiff(back[d], rule[d]))
+        rep.check(angdiff(back[worst], rule[worst]) <= 3.5, "gap fill: with "
+                  "the look direction on a drone's heading, drone %d is "
+                  "still %+.1f deg off its hull heading"
+                  % (worst, wrap180(back[worst] - rule[worst])))
+
+
+def _stage(stub, targets, clear_m=5.0, pause=0.35):
+    """Teleport ARMED drones to `targets` {id: (n, e)} one at a time, each
+    only when its target is clear of every other aircraft, with a pause so
+    the controller sees each move before the next. No snapshot it can take
+    then shows a pair inside min-separation. False if it cannot be done."""
+    todo = dict(targets)
+    parked = 0
+    while todo:
+        s = stub.state()
+        for d, (tn, te) in sorted(todo.items()):
+            if all(math.hypot(s[o]["n"] - tn, s[o]["e"] - te) >= clear_m
+                   for o in s if o != d):
+                stub.call("teleport", id=d, n=tn, e=te)
+                del todo[d]
+                break
+        else:
+            # Every target is blocked by a drone that has yet to move: park
+            # one out of the way first.
+            if parked >= len(targets):
+                return False
+            d = sorted(todo)[0]
+            stub.call("teleport", id=d, n=PARK_NE[0],
+                      e=PARK_NE[1] + 8.0 * parked)
+            parked += 1
+        time.sleep(pause)
+    return True
+
+
+def _membership_probe(rep, stub, base, joy, n, k, tw):
+    """A fenced-out drone is not a member of the flock the swarm law works
+    on (its centroid, the slide's split, the hollow core).
+
+    Observable: the slide's split rule. A swarm that flies squarely at an
+    ellipse splits in halves about the track of ITS CENTROID. The probe drone
+    stands in front of the compact building, on its axis, and the rest of the
+    flock is placed so that the centroid's track passes PROBE_TRACK_M south
+    of the probe: on a west stick the probe must slide NORTH. The fenced-out
+    drone k is put where, counted in, it moves that track to PROBE_TRACK_M
+    north of the probe: the probe would then slide SOUTH."""
+    stub.call("mark", name="flock membership")
+    rep.phase("flock membership")
+    flock = [d for d in range(1, n + 1) if d != k]
+    probe, rest = flock[0], flock[1:]
+    f, q = len(flock), len(rest)
+    axis_n, centre_e = COMPACT_C
+    # The rest: mean north such that the flock's centroid is PROBE_TRACK_M
+    # south of the axis; two rows 10 m apart, columns 9 m apart, east of the
+    # probe and clear of every shape.
+    mean_n = axis_n - PROBE_TRACK_M * f / q
+    targets = {probe: (axis_n, centre_e + COMPACT_R + PROBE_STANDOFF_M)}
+    for i, d in enumerate(rest):
+        row = 0.0 if (q % 2 and i == q - 1) else (-5.0 if i % 2 == 0 else 5.0)
+        targets[d] = (mean_n + row, -4.0 + 9.0 * (i // 2))
+    # Drone k: with it, the centroid is PROBE_TRACK_M NORTH of the axis.
+    out_n = axis_n + PROBE_TRACK_M * (2 * f + 1)
+    stub.call("teleport", id=k, n=out_n, e=PROBE_OUT_E)
+    # The probe last: cohesion pulls it toward the others (about 0.4 m/s
+    # here), so the stick goes on as soon as the controller has its new fix.
+    probe_at = targets.pop(probe)
+    if not rep.check(_stage(stub, targets) and _stage(stub,
+                                                      {probe: probe_at}),
+                     "could not stage the flock for the membership probe"):
+        return
+    time.sleep(0.15)
+    s = stub.state()
+    c_flock = _centroid(s, flock)[0]
+    c_all = _centroid(s)[0]
+    pn = s[probe]["n"]
+    # The staging is the test: say so if it is not what it must be. (The
+    # split rule ties within 0.57 m of a track and aims within 3.4 m.)
+    rep.check(pn - c_flock > 0.9 and c_all - pn > 0.9
+              and abs(c_flock - axis_n) < 0.5 * COMPACT_R
+              and abs(c_all - axis_n) < 0.5 * COMPACT_R,
+              "membership probe staged wrongly: probe north %.1f, flock "
+              "centroid %.1f, centroid with drone %d %.1f, axis %.1f"
+              % (pn, c_flock, k, c_all, axis_n))
+    rep.check(_meta(base).get("swarming") and k in (
+        _meta(base).get("removed") or []), "the membership probe needs the "
+        "swarm armed with drone %d fenced out (swarming=%s, removed=%s)"
+        % (k, _meta(base).get("swarming"), _meta(base).get("removed")))
+    t0 = time.time() + 0.3
+    joy.set(ly=-1.0)
+    time.sleep(1.1)
+    t1 = time.time()
+    joy.set(ly=0.0)
+    time.sleep(0.5)
+    tw["membership"] = (t0, t1, probe, k)
+    s = stub.state()
+    rep.note("flock membership probe staged: probe drone %d at north %.1f, "
+             "flock centroid track %.1f, with drone %d counted %.1f; after "
+             "the pulse the probe is at north %.1f"
+             % (probe, pn, c_flock, k, c_all, s[probe]["n"]))
+    p = stub.phase()
+    rep.check(not p["intrusions"], "flock membership: drones entered an "
+              "obstacle: %s" % p["intrusions"])
+
+
 def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                  use_mqtt, min_sep, max_alt, slow, image_stream, rec, feed_map,
                  r0_obs, stitch_offset, tw):
@@ -566,6 +1021,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
               % " | ".join(gui.tail(8)))
     rep.check(stub.call("ping").get("stub") is True,
               "the controller is not running on the fake ds_wrapper")
+    _check_law_banner(rep, ctl, tw["law"])
     if use_mqtt:
         if n >= 3:
             rep.check(ctl.find(r"\[idcheck\] MISMATCH DETECTED and corrected"),
@@ -700,6 +1156,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
         rep.phase(phase_name)
         m = ctl.mark()
         c0 = _centroid(stub.state())
+        t_push = time.time()
         joy.set(**stick)
         t_end, t_in = time.time() + 15.0, None
         while time.time() < t_end:
@@ -714,6 +1171,7 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
             time.sleep(0.2)
         joy.set(**{k: 0.0 for k in stick})
         time.sleep(1.5)
+        tw.setdefault("pushes", []).append((t_push, time.time(), phase_name))
         c1 = _centroid(stub.state())
         p = stub.phase()
         moved = c1[axis] - c0[axis]
@@ -750,6 +1208,10 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
                          "until the min-separation failsafe stopped it (%s)"
                          % (phase_name, why[0].strip()))
         _check_bounds(rep, p, max_alt, slow)
+        rep.note("%s: closest approach %s m (drone %s), closest pair %s m"
+                 % (phase_name, close, (p["closest"].get(shape) or [0, "?"])[1],
+                    (p.get("min_sep") or ["?"])[0]))
+        tw["pushes"][-1] += (axis, (p["closest"].get(shape) or [0, None])[1])
         _reset_formation(rep, stub, base, pts, "%s reset" % phase_name)
 
     # Full stick west at the compact building: avoided as its ellipse, the
@@ -758,53 +1220,59 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     # (kinematic replica: formation stretched to 31 m, one drone left behind).
     if tw.get("ellipses"):
         phase_name = "fly west past compact building"
-        stub.call("mark", name=phase_name)
-        rep.phase(phase_name)
-        m = ctl.mark()
-        joy.set(ly=-1.0)
-        far_side = COMPACT[2] - 1.0
-        passed = wait_until(lambda: all(
-            s["e"] < far_side for s in stub.state().values())
-            or not _meta(base).get("swarming"), 30.0)
-        joy.set(ly=0.0)
-        time.sleep(1.5)
-        p = stub.phase()
-        lag = max(s["e"] for s in stub.state().values())
-        rep.check(passed and lag < far_side, "%s: a drone never got past it "
-                  "(the last is at east %.1f m, the far side at %.1f m) - "
-                  "stalled on a flat face" % (phase_name, lag, COMPACT[2]))
-        rep.check(not p["intrusions"], "%s: drones entered an obstacle: %s"
-                  % (phase_name, p["intrusions"]))
-        close = (p["closest"].get("rect1") or [None])[0]
-        rep.check(close is not None and close < r0_obs,
-                  "%s: closest approach %s m, never inside the %.1f m "
-                  "avoidance radius - this step tested nothing"
-                  % (phase_name, close, r0_obs))
-        if not _meta(base).get("swarming"):
-            why = ctl.find(r"\[FAILSAFE\]", m)
-            rep.fail("%s: swarming stopped (%s)" % (
-                phase_name, why[0].strip() if why else
-                _meta(base).get("start_refused")))
-        _check_bounds(rep, p, max_alt, slow)
-        _reset_formation(rep, stub, base, pts, "%s reset" % phase_name)
+        _fly_west_past_compact(rep, stub, base, ctl, joy, phase_name, r0_obs,
+                               max_alt, slow, "stalled on a flat face")
+        # With the slide on, once more DEAD ON the building's axis: the
+        # centroid's track and the centre drone both aim at its centre. The
+        # ellipse alone leaves that drone no sideways stick (its normal is
+        # straight back along the stick); the slide turns the stick it loses
+        # along the surface. Here the drone gets past either way (cohesion
+        # and the obstacle force move it off the axis within seconds), so
+        # the slide itself is proven on the logged stick, post-flight.
+        on_axis = [(pn + COMPACT_C[0], pe) for pn, pe in pts]
+        _reset_formation(rep, stub, base,
+                         on_axis if tw.get("slide") else pts,
+                         "%s reset" % phase_name)
+        if tw.get("slide"):
+            phase_name = "fly west dead on compact building"
+            # (when, the drone that starts on the axis: the centre one)
+            tw["dead_on"] = _fly_west_past_compact(
+                rep, stub, base, ctl, joy, phase_name, r0_obs, max_alt, slow,
+                "stalled dead on its axis (no slide round the ellipse?)"
+            ) + (1,)
+            _reset_formation(rep, stub, base, pts, "%s reset" % phase_name)
 
     # ----------------------------------------------------- heading modes
     stub.call("mark", name="climb and yaw")
     rep.phase("climb and yaw")
     s0 = stub.state()
-    joy.set(lz=1.0, az=0.5)
+    t_open = time.time()
+    # 0.8 on the yaw stick: about 26 deg/s with the expo curve (0.5 gave
+    # 12.5 deg/s, 51 deg in this step against the 45 it must exceed).
+    joy.set(lz=1.0, az=0.8)
     time.sleep(4.0)
     joy.set(lz=0.0, az=0.0)
     time.sleep(1.5)
+    tw["open_flight"] = (t_open, time.time())
     s1 = stub.state()
     dh = sum(angdiff(s1[d]["hdg"], s0[d]["hdg"]) for d in s1) / n
     climb = sum(s1[d]["alt"] - s0[d]["alt"] for d in s1) / n
     rep.check(dh > 45.0, "yaw stick turned the drones only %.0f deg" % dh)
     rep.check(climb > 4.0, "climb stick raised the drones only %.1f m" % climb)
+    rep.note("climb and yaw: %.0f deg (needs > 45), %.1f m (needs > 4)"
+             % (dh, climb))
     _check_bounds(rep, stub.phase(), max_alt, slow)
 
     stub.call("mark", name="convexhull")
     rep.phase("convexhull")
+    gap_fill = tw["law"]["look_gap_shift"] > 0
+    if gap_fill:
+        # Cameras down: no look direction, so the hull rule alone sets the
+        # headings (the gap fill's own step turns the cameras forward).
+        _post(base, {"action": "gimbal", "value": -90})
+    hdgs = [math.radians(v["hdg"]) for v in stub.state().values()]
+    tw["frame_yaw"] = math.degrees(math.atan2(
+        sum(math.sin(h) for h in hdgs), sum(math.cos(h) for h in hdgs)))
     _post(base, {"action": "heading", "value": "convexhull"})
     # A map edit while swarming must reach the controller without a Start.
     la1, lo1 = latlon(FAR_RECT[0], FAR_RECT[2])
@@ -825,14 +1293,28 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
               "heading mode is %r, not convexhull" % meta.get("heading_mode"))
     boundary = meta.get("hull_boundary") or []
     rep.check(boundary, "no hull boundary published")
-    s = stub.state()
-    cn, ce = _centroid(s)
-    for d in boundary:
-        out = bearing(s[d]["n"] - cn, s[d]["e"] - ce)
-        rep.check(angdiff(s[d]["hdg"], out) < 35.0,
-                  "hull drone %d faces %.0f deg, outward is %.0f"
-                  % (d, s[d]["hdg"], out))
+    _hull_outward(rep, stub, base, "convexhull")
+    if tw.get("core"):
+        # The hollow core pushes the middle drone out on to the ring. That
+        # takes a while at the core's ceiling (about 15 s here with gain 1.5).
+        t_core = time.time()
+        full = wait_until(lambda: len(_meta(base).get("hull_boundary")
+                                      or []) == n, 25.0)
+        rep.check(full, "hollow core on (--c-core %g), yet only %s of %d "
+                  "drones are on the hull after 25 s"
+                  % (tw["law"]["c_core"],
+                     _meta(base).get("hull_boundary"), n))
+        rep.note("hollow core: all %d drones on the hull %.0f s after the "
+                 "check began" % (n, time.time() - t_core))
+    if n >= 3:
+        _lone_hull_drone(rep, stub, base, ctl, joy, n, tw)
+        h0 = _settled_headings(stub, range(1, n + 1))
+        # Back under the hull rule: the lone drone too is on its heading.
+        _hull_rule(rep, stub, "after the lone drone")
+        if gap_fill:
+            _gap_fill(rep, stub, base, joy, n, tw, h0)
     stub.call("mark", name="point inwards")
+    rep.phase("point inwards")
     _post(base, {"action": "point_inwards", "value": True})
     time.sleep(6.5)
     meta = _meta(base)
@@ -934,7 +1416,15 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     s = stub.state()
     cn, ce = _centroid(s, [d for d in s if d != k])
     edge_e = max(p[1] for p in FENCE)
-    stub.call("teleport", id=k, n=cn, e=edge_e - 2.5)
+    # The obstacle force's damping (--c2-beta) acts on the MEASURED velocity:
+    # the drone arrives standing still, but its first fixes from there report
+    # it flying at the fence. The push logged for that first fix must be the
+    # damped one (post-flight; cohesion pulls the drone away within 0.3 s).
+    stub.call("garble", id=k, field="vy", value="%.2f" % DAMPING_PROBE_MPS,
+              s=0.3)
+    t_tp = time.time()
+    stub.call("teleport", id=k, n=cn, e=edge_e - FENCE_PROBE_DEPTH_M)
+    tw["fence_damping"] = (t_tp, t_tp + 0.8, k)
     tw["fence_approach"] = (time.time() + 0.4, None, k)
     time.sleep(1.5)
     tw["fence_approach"] = (tw["fence_approach"][0], time.time(), k)
@@ -954,6 +1444,19 @@ def _flight_body(rep, n, gui, ctl, stub, joy, base, p_cmd, fleet, slot_map,
     stub.call("teleport", id=k, n=cn - 20.0, e=ce)
     time.sleep(1.0)
     tw["fenced_out"] = (t_removed + 0.5, time.time(), k)
+    # Not a member of the swarm law's flock either. Only the slide (or the
+    # hollow core) reads the flock's centroid; the probe uses the slide.
+    if tw.get("slide") and 3 <= n <= 8:
+        _membership_probe(rep, stub, base, joy, n, k, tw)
+        s = stub.state()
+        cn, ce = _centroid(s, [d for d in s if d != k])
+        stub.call("mark", name="after flock membership")
+        stub.call("teleport", id=k, n=cn - 20.0, e=ce)
+        time.sleep(0.6)
+    elif tw.get("core"):
+        rep.warn("hollow core on with the slide off: nothing in this flight "
+                 "shows that a fenced-out drone is left out of the swarm "
+                 "law's flock (the probe needs the slide)")
 
     # ---------------------------------------- GPS dropout, frozen feed
     # The stick is held, so a dropped drone that kept its last command would
@@ -1265,6 +1768,10 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs, tw):
     floor.update(dict.fromkeys(("fly east at building", "fly north at wall"),
                                2.5 if tw.get("shields") else 0.5))
     floor["fly west past compact building"] = 2.5
+    # Dead on, the formation splits round the building (3.6 m measured).
+    floor["fly west dead on compact building"] = 2.5
+    floor.update(dict.fromkeys(("lone hull drone", "look gap",
+                                "flock membership"), 1.5))
     for p in stats.get("phases", []):
         if p["name"] in floor and p["min_sep"]:
             d, a, b = p["min_sep"]
@@ -1284,7 +1791,7 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs, tw):
         return
     try:
         with open(os.path.join(sess, "session.json"), encoding="utf-8") as f:
-            json.load(f)
+            tw["session"] = (json.load(f) or {}).get("meta") or {}
     except (OSError, ValueError) as e:
         rep.fail("session.json unreadable: %s" % e)
     events = {r.get("cmd") or "" for r in
@@ -1336,6 +1843,172 @@ def _flight_postflight(rep, n, ctl, gui, fleet, logs, tw):
         rep.check(nb and max(nb) <= n - 2, "a fenced-out drone was still a "
                   "flocking neighbour (n_neighbours up to %s with %d drones)"
                   % (max(nb) if nb else "?", n))
+    _check_law_log(rep, rows, events, tw, col)
+
+
+def _check_law_log(rep, rows, events, tw, col):
+    """The swarm law's terms, as swarm_debug.csv logged them."""
+    law = tw["law"]
+
+    def mag(r, a, b):
+        x, y = col(r, a), col(r, b)
+        return None if x is None or y is None else math.hypot(x, y)
+
+    def window(t0, t1, did=None):
+        return [r for t, d, r in rows
+                if t0 <= t <= t1 and (did is None or d == did)]
+    if "lone" in tw:
+        for want in ("HULL_LONE:%d" % tw["lone"], "HULL_LONE:0"):
+            rep.check(want in events, "flight log has no %s event" % want)
+    # Obstacle pushes: the proximity is logged; the stick shield took the
+    # stick off the drone that came closest; and with the damper on, a pair
+    # held near the neighbour gap was damped while it closed.
+    pushed = []
+    for push in tw.get("pushes", []):
+        t0, t1, name = push[:3]
+        got = window(t0, t1)
+        pushed += got
+        if len(push) < 5 or push[4] is None:
+            continue
+        axis, front = push[3], push[4]
+        des, stick = ("v_n_des", "v_n_stick") if axis == 0 else (
+            "v_e_des", "v_e_stick")
+        near = [r for r in window(t0, t1, front)
+                if col(r, "obs_prox") is not None and col(r, des)]
+        if not near or not tw.get("shields"):
+            continue
+        r = max(near, key=lambda r: col(r, "obs_prox"))
+        if col(r, "obs_prox") < 0.1:
+            continue        # never near: the obs_prox check below says so
+        kept = col(r, stick) / col(r, des)
+        rep.check(kept < 0.5, "%s: at its closest (obs_prox %.2f) drone %d "
+                  "still flies %.0f %% of the stick into the obstacle - the "
+                  "obstacle stick shield should have taken it off"
+                  % (name, col(r, "obs_prox"), front, 100.0 * kept))
+        rep.note("%s: at obs_prox %.2f drone %d keeps %.0f %% of the stick "
+                 "into the obstacle" % (name, col(r, "obs_prox"), front,
+                                        100.0 * kept))
+    if rep.check(pushed, "no swarm_debug rows from the obstacle pushes"):
+        prox = max([col(r, "obs_prox") or 0.0 for r in pushed])
+        rep.check(prox > 0.1, "obs_prox reached only %.2f while the swarm "
+                  "was pushed at an obstacle (1 = at the surface)" % prox)
+        damp = max([mag(r, "v_n_damp", "v_e_damp") or 0.0 for r in pushed])
+        # Pairs are held near the neighbour gap, inside the damper's range,
+        # and close on each other as the front row stops: about 0.1 x the
+        # gain was measured (0.034 m/s at 0.3).
+        need = 0.03 * law["c_damp"]
+        if tw.get("damper"):
+            rep.check(damp > need, "the close-range damper (--c-damp %g "
+                      "within %g m) never acted while the swarm was pushed "
+                      "at an obstacle: largest term %.3f m/s (needs %.3f)"
+                      % (law["c_damp"], law["d_damp"], damp, need))
+        rep.note("obstacle pushes: obs_prox up to %.2f (needs > 0.1), "
+                 "damper term up to %.3f m/s (needs > %.3f)"
+                 % (prox, damp, need))
+    every = [r for _, _, r in rows]
+    if not tw.get("damper"):
+        damp = max([mag(r, "v_n_damp", "v_e_damp") or 0.0 for r in every]
+                   or [0.0])
+        rep.check(damp == 0.0, "the damper is off, yet swarm_debug.csv logs "
+                  "a damper term of %.3f m/s" % damp)
+    # The hollow core: pushes somebody in open flight, or is exactly off.
+    if tw.get("core"):
+        of = tw.get("open_flight")
+        core = max([mag(r, "v_n_core", "v_e_core") or 0.0
+                    for r in (window(of[0], of[1]) if of else [])] or [0.0])
+        rep.check(core > 0.05, "hollow core on (--c-core %g), yet no drone "
+                  "got a core term in open flight (largest %.3f m/s)"
+                  % (law["c_core"], core))
+        rep.note("hollow core: term up to %.2f m/s in open flight" % core)
+    else:
+        core = max([mag(r, "v_n_core", "v_e_core") or 0.0 for r in every]
+                   or [0.0])
+        rep.check(core == 0.0, "the hollow core is off, yet swarm_debug.csv "
+                  "logs a core term of %.3f m/s" % core)
+    # The obstacle force's damping. The drone's first fix after the teleport
+    # is FENCE_PROBE_DEPTH_M inside the east edge and reports
+    # DAMPING_PROBE_MPS toward it: the push logged for that fix (the largest
+    # of the window: the drone is pulled away at once) must be the one
+    # GetObstacleForce gives with the gain asked for, not the undamped one.
+    fd = tw.get("fence_damping")
+    ses = tw.get("session") or {}
+    if fd and all(key in ses for key in ("d_obs", "r0_obs", "c_obs", "scale")):
+        t0, t1, k = fd
+        got = [col(r, "v_e_obs") for r in window(t0, t1, k)]
+        got = [v for v in got if v is not None]
+        from olfati_saber import ObstacleAvoidance
+
+        def push(c2_beta, speed):
+            av = ObstacleAvoidance(
+                d_obs_m=ses["d_obs"], r0_obs_m=ses["r0_obs"],
+                c_obs=ses["c_obs"], scale=ses["scale"], c2_beta=c2_beta,
+                max_obs=law["max_obs"])
+            edge = max(p[1] for p in FENCE)
+            return av.GetObstacleForce(
+                (0.0, edge - FENCE_PROBE_DEPTH_M), (0.0, speed), [], FENCE,
+                [])[1]
+        plain = push(0.0, 0.0)
+        want = push(law["c2_beta"], DAMPING_PROBE_MPS)
+        if rep.check(got, "no swarm_debug rows for the obstacle-damping "
+                     "probe (drone %d)" % k):
+            if law["c2_beta"] > 0:
+                rep.check(plain - want > 0.15, "the obstacle-damping probe "
+                          "cannot tell --c2-beta %g from 0 (%.2f against "
+                          "%.2f m/s) - this step tested nothing"
+                          % (law["c2_beta"], want, plain))
+            rep.check(abs(min(got) - want) < 0.1, "obstacle damping "
+                      "(--c2-beta %g): a drone %.1f m inside the fence that "
+                      "reports %.0f m/s toward it was pushed %.2f m/s; "
+                      "%.2f expected (%.2f with no damping). The gain or "
+                      "the measured velocity does not reach the obstacle "
+                      "force" % (law["c2_beta"], FENCE_PROBE_DEPTH_M,
+                                 DAMPING_PROBE_MPS, min(got), want, plain))
+            rep.note("obstacle damping probe: pushed %.2f m/s, %.2f expected "
+                     "with --c2-beta %g, %.2f with none"
+                     % (min(got), want, law["c2_beta"], plain))
+    # The slide, dead on the axis. The plain shield only takes stick off; so
+    # near the axis the drone is left almost no sideways stick (0.04-0.18 of
+    # what it lost, measured on drones 1-2 m off the axis). The slide turns
+    # what it lost along the ellipse (0.98 measured).
+    do = tw.get("dead_on")
+    if do:
+        t0, t1, d = do
+        lost = []
+        for r in window(t0, t1, d):
+            des, st_e, st_n = (col(r, "v_e_des"), col(r, "v_e_stick"),
+                               col(r, "v_n_stick"))
+            if None in (des, st_e, st_n) or des > -0.5:
+                continue
+            if st_e - des > 0.3:
+                lost.append((float(r["t_epoch"]), abs(st_n) / (st_e - des)))
+        lost = [x for t, x in lost if t <= lost[0][0] + 1.0]
+        if rep.check(lost, "dead on the compact building, drone %d never "
+                     "lost stick to the obstacle shield" % d):
+            turned = sum(lost) / len(lost)
+            rep.check(turned > 0.5, "dead on the compact building's axis, "
+                      "drone %d was left %.2f of the stick it lost as "
+                      "sideways stick (0.98 with the slide, under 0.2 with "
+                      "the plain shield): the slide round the ellipse did "
+                      "not act" % (d, turned))
+            rep.note("slide, dead on the axis: drone %d got %.2f of the "
+                     "stick it lost back as sideways stick (needs > 0.5)"
+                     % (d, turned))
+    # Flock membership: which way the probe slid (see _membership_probe).
+    mb = tw.get("membership")
+    if mb:
+        t0, t1, probe, k = mb
+        slid = [col(r, "v_n_stick") for r in window(t0, t1, probe)]
+        slid = [v for v in slid if v is not None]
+        if rep.check(slid, "no swarm_debug rows for the membership probe"):
+            mean = sum(slid) / len(slid)
+            rep.check(mean > 0.15, "flock membership: the probe drone %d "
+                      "slid %s (mean north stick %+.2f m/s); north is its "
+                      "side of the flock's track. The fenced-out drone %d "
+                      "is counted in the swarm law's flock, or the slide "
+                      "did not act" % (probe, "SOUTH" if mean < -0.15 else
+                                       "nowhere", mean, k))
+            rep.note("flock membership probe: drone %d slid north at "
+                     "%+.2f m/s (mean stick, needs > +0.15)" % (probe, mean))
 
 
 # ----------------------------------------------------- scenario: rotation
@@ -1445,19 +2118,97 @@ def scenario_rotation(run_dir):
 
 LIMITS_SLOW = 0.3
 LIMITS_MAX_ALT = 12.0
+# The limits flight starts low enough for a wall to have room to climb: its
+# entry stagger puts the upper drones 2 m above the start altitude.
+LIMITS_START_ALT = 8.0
+# Full climb stick held this long after the wall's top drone is on the
+# ceiling. With the raw stick in every setpoint the lower drones keep climbing
+# at 0.3-0.9 m/s (--slow 0.3) and the 4 m wall is flat within this time.
+WALL_HOLD_S = 6.0
+
+
+def _wall_into_ceiling(rep, stub, feed, joy, p_cmd, min_sep):
+    """A vertical-plane wall flown into the --max-alt ceiling with the climb
+    stick held: it must arrive and keep its vertical spread (the stick moves
+    it as a rigid body, only as far as its top drone has room). With the
+    stick added to every setpoint and clamped away at the ceiling, the lower
+    drones ratchet up and the wall goes flat against it."""
+    def setpoints():
+        return [v["cmd"][3] for v in stub.state().values()
+                if v["cmd"][3] is not None]
+
+    def spread(vals):
+        return max(vals) - min(vals) if vals else 0.0
+    stub.call("mark", name="wall at ceiling")
+    rep.phase("wall into the ceiling")
+    udp_send(p_cmd, json.dumps({"action": "plane", "value": True}))
+    on = wait_until(lambda: (feed.meta().get("plane") or {}).get("on"), 5.0)
+    if not rep.check(on, "the vertical plane did not engage (plane=%s, "
+                     "plane_mode=%s)" % (feed.meta().get("plane"),
+                                         feed.meta().get("plane_mode"))):
+        return
+    time.sleep(2.0)
+    before = setpoints()
+    rep.check(spread(before) > 2.0 and max(before) < LIMITS_MAX_ALT - 0.5,
+              "the wall's altitude setpoints %s leave nothing to test (they "
+              "must be spread, and below the %.0f m ceiling)"
+              % (before, LIMITS_MAX_ALT))
+    joy.set(lz=1.0)
+    arrived = wait_until(lambda: max(setpoints()) >= LIMITS_MAX_ALT - 0.01,
+                         10.0)
+    rep.check(arrived, "full climb stick never took the wall's top drone to "
+              "the %.0f m ceiling (setpoints %s): the climb stick does not "
+              "reach the wall" % (LIMITS_MAX_ALT, setpoints()))
+    time.sleep(WALL_HOLD_S)
+    after = setpoints()
+    true_alts = [v["alt"] for v in stub.state().values()]
+    joy.set(lz=0.0)
+    # The lattice's own vertical velocity closes the wall a little in this
+    # time (3.9 -> 3.3 m measured); flat against the ceiling it reads ~0.
+    rep.check(spread(after) > 0.6 * spread(before), "the wall went flat "
+              "against the ceiling: setpoints spread %.2f m before the "
+              "climb, %.2f m after %.0f s of full stick at the ceiling (%s)"
+              % (spread(before), spread(after), WALL_HOLD_S, after))
+    rep.check(spread(true_alts) > 0.5 * spread(before), "the aircraft are "
+              "only %.2f m apart in altitude at the ceiling (%.2f m wall)"
+              % (spread(true_alts), spread(before)))
+    rep.check(max(after) <= LIMITS_MAX_ALT + 0.01, "a wall setpoint is at "
+              "%.2f m, above the %.0f m ceiling" % (max(after),
+                                                    LIMITS_MAX_ALT))
+    p = stub.phase()
+    sep = (p.get("min_sep") or [None])[0]
+    rep.check(sep is not None and sep >= min_sep, "a pair came within %s m "
+              "on the wall at the ceiling (min-separation %.1f m)"
+              % (sep, min_sep))
+    rep.check(feed.meta().get("swarming"), "swarming stopped with the wall "
+              "at the ceiling")
+    _check_bounds(rep, p, LIMITS_MAX_ALT, LIMITS_SLOW)
+    rep.note("wall at the ceiling: setpoint spread %.2f m before, %.2f m "
+             "after %.0f s of full climb stick; closest pair %s m"
+             % (spread(before), spread(after), WALL_HOLD_S, sep))
+    stub.call("mark", name="wall off")
+    udp_send(p_cmd, json.dumps({"action": "plane", "value": False}))
+    off = wait_until(lambda: (lambda pl: not pl.get("on") and
+                              not pl.get("ramping"))(
+        feed.meta().get("plane") or {"on": True}), 20.0)
+    rep.check(off, "the wall never finished ramping back (%s)"
+              % feed.meta().get("plane"))
+    time.sleep(0.5)
 
 
 def scenario_limits(run_dir):
     """--slow and the --max-alt ceiling, with the bench's own settings: the
     operator's config (Slow 1.0, MaxAlt 100) never reaches either, so the
-    flight scenario cannot tell a broken scale or a missing clamp."""
+    flight scenario cannot tell a broken scale or a missing clamp. Also a
+    vertical-plane wall flown into that ceiling."""
     rep = Report("sitl_limits")
     rep.phase("boot")
     n = 3
     p_joy, p_cmd, p_feed, p_ctl, p_stop = free_ports(5)
     fleet = {
         "lat0": LAT0, "lon0": LON0,
-        "drones": [{"n": 0.0, "e": e, "alt": 10.0} for e in (-15.0, 0.0, 15.0)],
+        "drones": [{"n": 0.0, "e": e, "alt": LIMITS_START_ALT}
+                   for e in (-15.0, 0.0, 15.0)],
         "control_port": p_ctl,
         "oracle": os.path.join(run_dir, "oracle_limits.json"),
     }
@@ -1488,6 +2239,8 @@ def scenario_limits(run_dir):
                          % feed.meta().get("start_refused")):
             raise RuntimeError("not armed")
         time.sleep(1.0)
+        _wall_into_ceiling(rep, stub, feed, joy, p_cmd, source_constant(
+            "swarm_flocking.py", "DEFAULT_MIN_SEPARATION_M"))
         stub.call("mark", name="full stick")
         rep.phase("full stick, --slow %.1f, --max-alt %.0f"
                   % (LIMITS_SLOW, LIMITS_MAX_ALT))
@@ -1531,8 +2284,9 @@ def scenario_limits(run_dir):
         check_rates(rep, stats, floor=3.0)
     except (OSError, ValueError) as e:
         rep.fail("no oracle file: %s" % e)
-    return rep.finish("--slow %.1f caps every command at %.2f m/s and "
-                      "--max-alt %.0f holds the climb"
+    return rep.finish("--slow %.1f caps every command at %.2f m/s, "
+                      "--max-alt %.0f holds the climb, and a wall flown "
+                      "into that ceiling keeps its shape"
                       % (LIMITS_SLOW, 6.0 * LIMITS_SLOW, LIMITS_MAX_ALT))
 
 
@@ -1631,10 +2385,14 @@ def main():
                                          "joystick"))
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--drones", type=int)
+    ap.add_argument("--launcher-args", default="",
+                    help="flight only: dji-flocking.ps1 parameters on top of "
+                         "the config, e.g. \"-CCore 1.5 -SlideHeadOn 0\" "
+                         "(to try the flight under other settings)")
     a = ap.parse_args()
     os.makedirs(a.run_dir, exist_ok=True)
     if a.scenario == "flight":
-        return scenario_flight(a.run_dir, a.drones)
+        return scenario_flight(a.run_dir, a.drones, a.launcher_args.split())
     if a.scenario == "rotation":
         return scenario_rotation(a.run_dir)
     if a.scenario == "limits":

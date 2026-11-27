@@ -1,8 +1,9 @@
 """
 Does the bench still catch what it should? Planted faults (mutation check)
 =========================================================================
-    python bench/mutants.py              # every mutant (~45 min)
+    python bench/mutants.py              # every mutant (~2 h)
     python bench/mutants.py --only M01,N24
+    python bench/mutants.py --only N32 -v   # with the assertions that failed
     python bench/mutants.py --list
 
 Each mutant is one realistic fault in the flight code, the app or the bench's
@@ -15,7 +16,7 @@ fault of that kind would reach the field. The real tree is never modified.
 Run it after changing the bench (a check that got weaker shows up here) or
 after a refactor that moves a mutant's target text (it then reports STALE:
 update the mutant, it is not a pass). Opt-in, not part of any tier: most
-mutants need the ~2 min simulated flight. It started on 2026-11-25 as an
+mutants need the ~3.5 min simulated flight. It started on 2026-11-25 as an
 adversarial review of the new bench, which caught 4 of the first 21; see
 TODO.md (Ground tests).
 
@@ -23,6 +24,7 @@ Exit code: 0 when every mutant was caught, 1 otherwise, 2 on setup errors.
 """
 
 import argparse
+import glob
 import os
 import shutil
 import subprocess
@@ -38,6 +40,11 @@ SIM_REPO = os.path.join(os.path.dirname(REPO), "vr_swarm_simulation")
 SF = "AOS server/swarm_flocking.py"
 JC = "AOS server/joystick_controller.py"
 OS_ = "AOS server/olfati_saber.py"
+# The sum of each drone's command terms (stick shields or slide, cohesion,
+# obstacle force, damper, core, clamp, --slow). It was inline in
+# swarm_flocking.run() until 2026-11-26.
+LAW = "AOS server/swarm_law.py"
+SP = "AOS server/swarm_plane.py"
 APP = "lis-swarm-app/app/src/main/java/com/lisswarm/SwarmActivity.java"
 
 # name: (what it breaks, checks expected to catch it, [(file, old, new)])
@@ -53,8 +60,8 @@ MUTANTS = {
             ["sitl_flight"], [(SF,
         "                    ctrl.set_velocity(v_n_total, v_e_total, cmd_yaw_rate, alt_cmd)",
         "                    _h = math.radians(hdg); ctrl.set_velocity(v_n_total*math.cos(_h)+v_e_total*math.sin(_h), -v_n_total*math.sin(_h)+v_e_total*math.cos(_h), cmd_yaw_rate, alt_cmd)")]),
-    "M04": ("obstacle force's east term dropped", ["sitl_flight"], [(SF,
-        "v_e_total = v_e_des + v_e_corr + o_e", "v_e_total = v_e_des + v_e_corr")]),
+    "M04": ("obstacle force's east term dropped", ["sitl_flight"], [(LAW,
+        "v_e = st_e + c_e + o_e + d_e + k_e", "v_e = st_e + c_e + d_e + k_e")]),
     "M05": ("demostitch fan ignored (every drone flies the shared heading)",
             ["sitl_flight"], [(SF,
         "drone_target = stitch_targets.get(did, target_yaw)",
@@ -68,8 +75,8 @@ MUTANTS = {
             [(SF, "target_alt = max(MIN_ALT_M, min(max_alt,",
               "target_alt = max(MIN_ALT_M, min(1e9,")]),
     "M08": ("--slow no longer scales the velocity command", ["sitl_limits"],
-            [(SF, "                v_n_total *= speed_scale\n                v_e_total *= speed_scale",
-              "                pass")]),
+            [(LAW, '"v_n": v_n * speed_scale, "v_e": v_e * speed_scale,',
+              '"v_n": v_n, "v_e": v_e,')]),
     "M09": ("a fenced-out drone stays a flocking neighbour", ["sitl_flight"],
             [(SF, "if j != did and j not in removed]", "if j != did]")]),
     "M10": ("Start arms although the identity probe failed", ["sitl_flight"],
@@ -81,8 +88,8 @@ MUTANTS = {
             [(SF, "pose_solver = CameraPoseSolver()",
               "pose_solver = CameraPoseSolver(yaw_source='gimbal')")]),
     "M13": ("geofence soft repulsion dropped from GetObstacleForce", ["unit"],
-            [(OS_, "fn, fe = self.fence_force(pos_ne, vel_ne, fence_ne)",
-              "fn, fe = 0.0, 0.0")]),
+            [(OS_, "            fr = self._fence_frame(pos_ne, fence_ne)",
+              "            fr = None")]),
     "M14": ("rotation check runs with drones too close", ["sitl_rotation"],
             [(SF, "                if dist < need:\n                    return self._refuse(",
               "                if False:\n                    return self._refuse(")]),
@@ -105,8 +112,8 @@ MUTANTS = {
                              "if ($MinSeparation -ne 3.0)",
                              "if ($MinSeparation -ne 2.0)")]),
     "M20": ("obstacle force's north term sign flipped (walls attract)",
-            ["sitl_flight"], [(SF, "v_n_total = v_n_stick + v_n_corr + o_n",
-                               "v_n_total = v_n_stick + v_n_corr - o_n")]),
+            ["sitl_flight"], [(LAW, "v_n = st_n + c_n + o_n + d_n + k_n",
+                               "v_n = st_n + c_n - o_n + d_n + k_n")]),
     "M21": ("building footprints (polygon obstacles) ignored",
             ["sitl_flight"], [(SF,
         '            elif ob.get("vertices"):', "            elif False:")]),
@@ -124,16 +131,22 @@ MUTANTS = {
     "N26": ("point-inwards toggle ignored", ["sitl_flight"],
             [(SF, "if pin != heading_ctrl.point_inwards:", "if False:")]),
     "N27": ("the controller stops passing the geofence to the avoidance force",
-            ["sitl_flight"], [(SF,
-        "self_pos, self_vel, rects_ne, fence_ne, polys_ne,",
-        "self_pos, self_vel, rects_ne, None, polys_ne,")]),
+            ["sitl_flight"], [(LAW,
+        "pos, vel, rects_ne, fence_ne, polys_ne, ells_ne)",
+        "pos, vel, rects_ne, None, polys_ne, ells_ne)")]),
     "N28": ("the obstacle stick shield is skipped (full stick into walls)",
-            ["sitl_flight"], [(SF,
-        "v_n_stick, v_e_stick = remove_inward(v_n_des, v_e_des, frames)",
-        "v_n_stick, v_e_stick = v_n_des, v_e_des")]),
+            # Two paths since the slide: slide_command() shields for the
+            # ellipses and calls remove_inward for the rest. The same fault
+            # is the raw stick on both.
+            ["sitl_flight"], [
+        (LAW, '        if t["slide_on"]:\n            st_n, st_e = slide_command(',
+         '        if False:\n            st_n, st_e = slide_command('),
+        (LAW, "st_n, st_e = remove_inward(v_n_des, v_e_des, frames)",
+         "st_n, st_e = v_n_des, v_e_des")]),
     "N29": ("the neighbour stick shield never engages",
-            ["sitl_flight"], [(SF, "nbr_on = (nbr_gap > 0 and",
-                               "nbr_on = (False and")]),
+            ["sitl_flight"], [(LAW,
+        "if (horizontal and s.nbr_gap > 0 and s.nbr_decel > 0",
+        "if (False and s.nbr_gap > 0 and s.nbr_decel > 0")]),
     "N30": ("obstacles never avoided as their ellipse (flat faces stall)",
             ["sitl_flight"], [(SF,
         "ell = avoidance_ellipse(ob, ell_cap, ell_excess)", "ell = None")]),
@@ -141,6 +154,64 @@ MUTANTS = {
             ["sitl_flight"], [(SF,
         "ell = avoidance_ellipse(ob, ellipse_cap, ellipse_max_excess_m)",
         "ell = None")]),
+    # 2026-11-26: the composed law (swarm_law.py), the slide, the lone hull
+    # drone, the look-direction gap fill, the wall at the ceiling, the yaw
+    # stick's curve.
+    "N32": ("the slide round ellipses is never applied (dead on the axis a "
+            "drone stalls)", ["sitl_flight"], [(LAW,
+        '"core_r": core_r, "slide_on": slide_on, "aimed": aimed,',
+        '"core_r": core_r, "slide_on": False, "aimed": aimed,')]),
+    "N33": ("convex-hull mode: a drone alone in the flock does not get the "
+            "yaw stick", ["sitl_flight"], [(SF,
+        "                    if did == lone_hull:",
+        "                    if False:")]),
+    "N34": ("the look direction is never passed to the hull heading rule "
+            "(no gap fill)", ["sitl_flight"], [(SF,
+        "if did not in removed}, dt, look_deg=look,",
+        "if did not in removed}, dt, look_deg=None,")]),
+    "N35": ("the wall takes the raw climb stick (no headroom limit: flat "
+            "against the ceiling)", ["sitl_limits"], [(SP,
+        "alt = start_alt[did] + (v_up + wall_climb_mps) * speed_scale * dt",
+        "alt = start_alt[did] + (v_up + stick_climb_mps) * speed_scale * dt")]),
+    "N36": ("--c2-beta never reaches the obstacle force", ["sitl_flight"],
+            [(SF, "                              c2_beta=args.c2_beta, max_obs=args.max_obs)",
+              "                              max_obs=args.max_obs)")]),
+    "N37": ("--c-damp never reaches the swarm law", ["sitl_flight"],
+            [(SF, "        c_damp=args.c_damp, d_damp_m=args.d_damp,",
+              "        d_damp_m=args.d_damp,")]),
+    "N38": ("the close-range damper's sign flipped in the command sum",
+            ["swarm_law"],
+            [(LAW, "v_n = st_n + c_n + o_n + d_n + k_n",
+              "v_n = st_n + c_n + o_n - d_n + k_n"),
+             (LAW, "v_e = st_e + c_e + o_e + d_e + k_e",
+              "v_e = st_e + c_e + o_e - d_e + k_e")]),
+    "N39": ("the hollow core's sign flipped in the command sum",
+            ["swarm_law"],
+            [(LAW, "v_n = st_n + c_n + o_n + d_n + k_n",
+              "v_n = st_n + c_n + o_n + d_n - k_n"),
+             (LAW, "v_e = st_e + c_e + o_e + d_e + k_e",
+              "v_e = st_e + c_e + o_e + d_e - k_e")]),
+    "N40": ("a fenced-out drone is a member of the swarm law's flock "
+            "(centroid, slide split, core)", ["sitl_flight"], [(SF,
+        "{j: (snap[j][0], snap[j][1]) for j in snap if j not in removed},",
+        "{j: (snap[j][0], snap[j][1]) for j in snap},")]),
+    "N41": ("the yaw stick's expo curve removed (linear response)", ["unit"],
+            [(JC, "return ((1.0 - expo) * x + expo * x * x * x) * YAW_RATE_DEG_S * speed_scale",
+              "return x * YAW_RATE_DEG_S * speed_scale")]),
+    "N42": ("the obstacle proximity never reaches the flight log",
+            ["sitl_flight"], [(LAW,
+        '"core_n": k_n, "core_e": k_e, "prox": prox,',
+        '"core_n": k_n, "core_e": k_e, "prox": 0.0,')]),
+    "N43": ("the gap fill stays on with the cameras pointing down",
+            ["sitl_flight"], [(SF,
+        "if look_gap_shift > 0 and gp_now > LOOK_GAP_NADIR_PITCH_DEG:",
+        "if look_gap_shift > 0:")]),
+    "N44": ("the hollow core runs although --c-core is 0", ["sitl_flight"],
+            [(SF, "hollow_core=args.c_core > 0, c_core=args.c_core,",
+              "hollow_core=True, c_core=1.5,")]),
+    "N45": ("the yaw stick's full-stick rate changed (60 deg/s, above the "
+            "clamp)", ["unit"],
+            [(JC, "YAW_RATE_DEG_S   = 40.0 ", "YAW_RATE_DEG_S   = 60.0 ")]),
 }
 
 FIELD_BINARIES = ("ds_wrapper.cp37-win_amd64.pyd", "DroneSwarmServer.exe",
@@ -148,9 +219,12 @@ FIELD_BINARIES = ("ds_wrapper.cp37-win_amd64.pyd", "DroneSwarmServer.exe",
 
 
 def copy_tree(dest):
-    """The tracked files of this working tree (uncommitted edits included)."""
+    """The files of this working tree: the tracked ones (uncommitted edits
+    included) and new ones that git does not ignore (the flight code imports
+    a module before anyone has added it)."""
     out = subprocess.run(
-        ["git", "-C", REPO, "ls-files", "-z", "AOS server",
+        ["git", "-C", REPO, "ls-files", "-z", "--cached", "--others",
+         "--exclude-standard", "AOS server",
          "lis-swarm-app/app/src/main/java", "rc-joystick/pc"],
         stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
     for rel in filter(None, out.split("\0")):
@@ -204,7 +278,27 @@ def run_bench(root, checks, sim_repo):
         stderr=subprocess.STDOUT)
     lines = p.stdout.decode("utf-8", "replace").splitlines()
     fails = [l.strip() for l in lines if "FAIL " in l and "s  " in l]
-    return p.returncode, time.time() - t0, fails
+    return p.returncode, time.time() - t0, fails, _fail_lines(root, checks)
+
+
+def _fail_lines(root, checks, most=6):
+    """The individual failed assertions of the run that just ended, from the
+    checks' own logs (the bench's table only shows the first of each)."""
+    runs = sorted(d for d in glob.glob(os.path.join(
+        root, "AOS server", "bench_logs", "*")) if os.path.isdir(d))
+    out = []
+    for check in checks if runs else ():
+        try:
+            with open(os.path.join(runs[-1], check + ".log"),
+                      encoding="utf-8", errors="replace") as f:
+                hits = [l.strip() for l in f if l.startswith("  FAIL:")
+                        or l.startswith("AssertionError")]
+        except OSError:
+            continue
+        out += ["%s: %s" % (check, h[:230]) for h in hits[:most]]
+        if len(hits) > most:
+            out.append("%s: ... %d more" % (check, len(hits) - most))
+    return out
 
 
 def main():
@@ -214,6 +308,9 @@ def main():
     ap.add_argument("--sim-repo", default=SIM_REPO)
     ap.add_argument("--keep-copy", action="store_true",
                     help="leave the scratch copy in place")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="list each mutant's failed assertions (which line "
+                         "of which check caught it)")
     a = ap.parse_args()
     if a.list:
         for name, (what, checks, _) in MUTANTS.items():
@@ -235,7 +332,7 @@ def main():
     try:
         checks = sorted({c for n in names for c in MUTANTS[n][1]})
         print("baseline: %s" % ",".join(checks), flush=True)
-        code, secs, fails = run_bench(root, checks, a.sim_repo)
+        code, secs, fails, _ = run_bench(root, checks, a.sim_repo)
         if code != 0:
             print("baseline FAILED in %.0f s - fix the bench first; a mutant "
                   "is only meaningful against a passing baseline:" % secs)
@@ -251,7 +348,8 @@ def main():
                 print("STALE   %s %s: %s" % (name, what, err), flush=True)
                 continue
             try:
-                code, secs, fails = run_bench(root, checks, a.sim_repo)
+                code, secs, fails, detail = run_bench(root, checks,
+                                                      a.sim_repo)
             finally:
                 restore(root, edits)
             verdict = "CAUGHT" if code != 0 else "MISSED"
@@ -260,6 +358,9 @@ def main():
             print("%-7s %s %s (%.0f s)%s" % (
                 verdict, name, what, secs,
                 ("\n          " + why[:200]) if why else ""), flush=True)
+            if a.verbose:
+                for line in detail:
+                    print("            " + line, flush=True)
     finally:
         if not a.keep_copy:
             shutil.rmtree(root, ignore_errors=True)

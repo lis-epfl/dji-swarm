@@ -12,7 +12,9 @@ threads: any wrapper call would raise). Covered:
   last good sample is kept), the telemetry change clock the frozen-feed
   failsafe reads, the identity remap dropping the old slot's
   sample and any fetch in flight across it, the yaw heading-hold clamp and
-  deadband, the target-heading anti-windup across the +-180 wrap, and
+  deadband, the yaw stick's rate curve (yaw_stick_rate: 40 deg/s at full
+  stick, expo, clamp, --slow), the target-heading anti-windup across the
+  +-180 wrap, and
   DroneController.set_velocity/set_gimbal's clamps and non-finite refusal;
 - swarm_flocking: spacing map, swarm mean heading across the wrap, the
   geometry-free GUI feed (and that a full 400-obstacle map still fits one
@@ -227,6 +229,63 @@ def check_heading_hold(rep):
     rep.check(jc.heading_hold_rate(0.0, 90.0, p_scale=0.3)
               > jc.heading_hold_rate(0.0, 90.0), "--slow does not scale the "
               "heading-hold P term")
+
+
+def check_yaw_stick(rep):
+    """yaw_stick_rate: the yaw stick's feed-forward, used by both controllers.
+    The numbers are the flown response (40 deg/s at full stick, expo 0.5), not
+    read from the module: a changed constant must show up here."""
+    f = jc.yaw_stick_rate
+    full = 40.0
+    rep.check(f(0.0) == 0.0, "centre stick gives %r deg/s, not 0" % f(0.0))
+    rep.check(abs(f(1.0) - full) < 1e-9 and abs(f(-1.0) + full) < 1e-9,
+              "full stick gives %r / %r deg/s, expected +-%.0f"
+              % (f(1.0), f(-1.0), full))
+    rep.check(f(1.0) <= jc.MAX_YAW_RATE_DEG_S + 1e-9, "full stick asks for "
+              "%.1f deg/s, above the %.0f deg/s clamp (the target would run "
+              "ahead and sit on its lead clamp)"
+              % (f(1.0), jc.MAX_YAW_RATE_DEG_S))
+    # Expo 0.5: (1 - e)*x + e*x^3, so half stick is 31.25 % of the full rate.
+    rep.check(abs(f(0.5) - 0.3125 * full) < 1e-9, "half stick gives %.3f "
+              "deg/s, expected %.3f (31.25 %% of full at expo 0.5)"
+              % (f(0.5), 0.3125 * full))
+    rep.check(abs(f(0.5, expo=0.5) - 0.3125 * full) < 1e-9
+              and abs(f(0.5, expo=0.0) - 0.5 * full) < 1e-9
+              and abs(f(0.5, expo=1.0) - 0.125 * full) < 1e-9,
+              "the expo argument does not shape the curve: half stick gives "
+              "%r / %r / %r deg/s at expo 0.5 / 0 / 1"
+              % (f(0.5, expo=0.5), f(0.5, expo=0.0), f(0.5, expo=1.0)))
+    prev = None
+    for i in range(-100, 101):
+        x = i / 100.0
+        r = f(x)
+        if not (finite(r) and abs(r + f(-x)) < 1e-9):
+            rep.fail("yaw_stick_rate is not odd at %.2f: %r vs %r"
+                     % (x, r, f(-x)))
+            break
+        if prev is not None and r <= prev:
+            rep.fail("yaw_stick_rate is not increasing at %.2f (%r after %r)"
+                     % (x, r, prev))
+            break
+        if abs(r) > abs(x) * full + 1e-9:
+            rep.fail("yaw_stick_rate(%.2f) = %r is above the linear response"
+                     % (x, r))
+            break
+        prev = r
+    # Out of range: clamped to full stick (the cubic would amplify it).
+    for x in (1.0001, 1.5, 7.0, 1e9):
+        rep.check(f(x) == f(1.0) and f(-x) == f(-1.0), "a stick of %r is not "
+                  "clamped to full stick (%r deg/s)" % (x, f(x)))
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        rep.check(f(bad) == 0.0, "a %r stick gives %r deg/s, not 0"
+                  % (bad, f(bad)))
+    # --slow scales the rate.
+    for x in (-1.0, -0.4, 0.25, 0.8, 1.0):
+        for scale in (0.2, 0.3, 1.0):
+            rep.check(abs(f(x, scale) - scale * f(x)) < 1e-9, "--slow %.1f "
+                      "does not scale the yaw stick at %.2f: %r vs %r"
+                      % (scale, x, f(x, scale), scale * f(x)))
+    rep.check(f(0.7, 0.0) == 0.0, "a speed scale of 0 still turns")
 
 
 def check_target_heading(rep):
@@ -585,7 +644,8 @@ def check_trailer(rep):
 
 
 CHECKS = [check_parse_telemetry, check_telemetry_keeps_last_good,
-          check_telemetry_freshness, check_remap_clears_telemetry, check_heading_hold, check_target_heading,
+          check_telemetry_freshness, check_remap_clears_telemetry,
+          check_heading_hold, check_yaw_stick, check_target_heading,
           check_set_velocity, check_spacing_and_heading, check_feed,
           check_inside_gate, check_shapes_reload, check_rotation_verdicts,
           check_degenerate, check_fence_force, check_parse_scan,

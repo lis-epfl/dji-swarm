@@ -65,7 +65,16 @@ TELEMETRY_OFFSET = 3110408
 # angular.z is a yaw-rate stick in [-1, 1].
 MAX_PITCH_MPS    = 3.0     # forward velocity at full stick (m/s)
 MAX_ROLL_MPS     = 3.0     # right velocity at full stick (m/s)
-YAW_RATE_DEG_S   = 60.0    # yaw rate at full angular.z (deg/s) — stick feed-forward
+# Yaw stick: 40 deg/s at full stick (was 60), shaped by YAW_STICK_EXPO. Ported
+# from the Unity sim (bodyYawRate / bodyYawExpo, 2026-11-04: the controller
+# turned too fast). 40 is MAX_YAW_RATE_DEG_S, so full stick asks for exactly
+# what the clamp lets through; the old 60 only pinned the target against its
+# lead clamp. See yaw_stick_rate().
+YAW_RATE_DEG_S   = 40.0    # yaw rate at full angular.z (deg/s) — stick feed-forward
+# RC-style expo on the yaw stick: (1 - e)*x + e*x^3. It keeps 0 and +-1 fixed,
+# so only partial stick feels it: at 0.5, half stick turns at 31% of the full
+# rate. 0 = linear (the old response).
+YAW_STICK_EXPO   = 0.5
 VERT_RATE_MPS    = 2.0     # climb/descent rate at full linear.z (m/s) — integrated
 MAX_ALT_M        = 30.0    # cap on the integrated altitude target
 INITIAL_ALT_M    = 4.0     # seed altitude when VS mode starts (drones never target 0 m)
@@ -128,6 +137,21 @@ SLOW_DEFAULT_SCALE = 0.3
 
 def _deadzone(v, dz=JOYSTICK_DEADZONE):
     return 0.0 if abs(v) < dz else v
+
+
+def yaw_stick_rate(stick, speed_scale=1.0, expo=None):
+    """Yaw-rate feed-forward (deg/s) for a yaw-stick deflection in [-1, 1]
+    (already dead-zoned): YAW_RATE_DEG_S at full stick, shaped by the expo
+    curve (1 - e)*x + e*x^3 (the sim's bodyYawExpo). The curve is odd and
+    monotonic and keeps 0 and +-1 fixed. The stick is clamped to [-1, 1]
+    first, because the cubic would amplify an out-of-range value, and a
+    non-finite stick gives 0. speed_scale is the --slow factor."""
+    if expo is None:
+        expo = YAW_STICK_EXPO
+    if not math.isfinite(stick):
+        return 0.0
+    x = max(-1.0, min(1.0, stick))
+    return ((1.0 - expo) * x + expo * x * x * x) * YAW_RATE_DEG_S * speed_scale
 
 
 def _normalize_heading_180(h):
@@ -796,7 +820,7 @@ def udp_joystick_mode(controller, receiver, speed_scale=1.0):
         # Yaw: integrate the stick into an absolute heading target (the hold
         # setpoint), then command a smooth yaw RATE toward it — stick feed-forward
         # leads the turn, the P term holds heading when the stick is centred.
-        ff_yaw_rate = ang_z * YAW_RATE_DEG_S * speed_scale
+        ff_yaw_rate = yaw_stick_rate(ang_z, speed_scale)
         cur_heading = controller.telemetry.get('heading') if controller.telemetry else None
         target_yaw = integrate_target_heading(target_yaw, ff_yaw_rate, dt, cur_heading)
         cmd_yaw_rate = heading_hold_rate(target_yaw, cur_heading, ff_yaw_rate,

@@ -121,7 +121,14 @@ def registry():
               [PY, os.path.join(BENCH, "unit_checks.py")], AOS,
               "unit checks for joystick_controller, swarm_flocking, control "
               "laws, wire helpers"),
+        Check("law_replica", "default", 240,
+              [PY, os.path.join(BENCH, "law_replica.py")], AOS,
+              "swarm_law in closed loop on the measured fleet model: hover, "
+              "cruise, wall/footprint/fence push, cohesion pull, ellipse "
+              "pass, slide identity, gain margin, damper"),
         _selfcheck("olfati_saber", "olfati_saber.py"),
+        _selfcheck("swarm_law", "swarm_law.py"),
+        _selfcheck("swarm_slide", "swarm_slide.py"),
         _selfcheck("swarm_plane", "swarm_plane.py"),
         _selfcheck("heading_convexhull", "heading_convexhull.py"),
         _selfcheck("heading_demostitch", "heading_demostitch.py"),

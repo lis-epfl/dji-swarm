@@ -54,6 +54,13 @@
 #                                     # range m / neighbour gap m; -NeighbourDecel m/s^2)
 #   .\dji-flocking.ps1 -EllipseMaxExcess 0   # avoid every obstacle as its footprint (no
 #                                     # ellipses); -EllipseCap sets their max aspect (1-2)
+#   .\dji-flocking.ps1 -C2Beta 0 -CDamp 0 -CCore 0 -SlideHeadOn 0 -LookGapShift 0
+#                                     # turn off the terms ported from the Unity sim:
+#                                     # obstacle damping (-MaxObs = its force ceiling),
+#                                     # the close-range damper (-DDamp = its range m),
+#                                     # the hollow swarm core (gain, e.g. 1.5 = on),
+#                                     # slide round ellipse obstacles, and the hull
+#                                     # heading's look-direction gap fill (deg)
 #   .\dji-flocking.ps1 -AirlinkBands 2G4,2G4,5G8   # per-drone RF band split (2G4|5G8|DUAL|-),
 #                                     # one value = all drones; sent as a one-shot AIRLINK
 #                                     # command to each RC at startup (results on the RC screen)
@@ -100,6 +107,13 @@ param(
     [double]$NeighbourDecel,
     [double]$EllipseMaxExcess,
     [double]$EllipseCap,
+    [double]$C2Beta,
+    [double]$MaxObs,
+    [double]$CDamp,
+    [double]$DDamp,
+    [double]$CCore,
+    [double]$SlideHeadOn,
+    [double]$LookGapShift,
     [switch]$ConvexHull,
     [switch]$PointInwards,
     [switch]$DemoStitch,
@@ -140,6 +154,8 @@ $settings = @{
     DObs = 5.0; R0Obs = 6.0; CObs = 4.3
     DShield = 10.0; NeighbourGap = 4.0; NeighbourDecel = 1.5
     EllipseMaxExcess = 5.0; EllipseCap = 1.5
+    C2Beta = 0.5; MaxObs = 0.0; CDamp = 0.4; DDamp = 8.0
+    CCore = 0.0; SlideHeadOn = 0.8; LookGapShift = 15.0
     DroneIPs = @()
     IdentityCheck = $true; MinSeparation = 3.0
     PlaneMode = $false; PlaneGain = 0.25; PlaneLeash = 12.0; MaxAlt = 30.0
@@ -189,6 +205,13 @@ if ($PSBoundParameters.ContainsKey('NeighbourGap')) { $settings.NeighbourGap = $
 if ($PSBoundParameters.ContainsKey('NeighbourDecel')) { $settings.NeighbourDecel = $NeighbourDecel }
 if ($PSBoundParameters.ContainsKey('EllipseMaxExcess')) { $settings.EllipseMaxExcess = $EllipseMaxExcess }
 if ($PSBoundParameters.ContainsKey('EllipseCap'))   { $settings.EllipseCap = $EllipseCap }
+if ($PSBoundParameters.ContainsKey('C2Beta'))       { $settings.C2Beta = $C2Beta }
+if ($PSBoundParameters.ContainsKey('MaxObs'))       { $settings.MaxObs = $MaxObs }
+if ($PSBoundParameters.ContainsKey('CDamp'))        { $settings.CDamp = $CDamp }
+if ($PSBoundParameters.ContainsKey('DDamp'))        { $settings.DDamp = $DDamp }
+if ($PSBoundParameters.ContainsKey('CCore'))        { $settings.CCore = $CCore }
+if ($PSBoundParameters.ContainsKey('SlideHeadOn'))  { $settings.SlideHeadOn = $SlideHeadOn }
+if ($PSBoundParameters.ContainsKey('LookGapShift')) { $settings.LookGapShift = $LookGapShift }
 # -ConvexHull / -DemoStitch are convenience aliases that force a heading mode.
 if ($ConvexHull -and $DemoStitch) { throw "-ConvexHull and -DemoStitch are mutually exclusive" }
 if ($ConvexHull)                                    { $settings.Heading = 'convexhull' }
@@ -228,6 +251,13 @@ $NeighbourGap  = [double]$settings.NeighbourGap
 $NeighbourDecel = [double]$settings.NeighbourDecel
 $EllipseMaxExcess = [double]$settings.EllipseMaxExcess
 $EllipseCap    = [double]$settings.EllipseCap
+$C2Beta        = [double]$settings.C2Beta
+$MaxObs        = [double]$settings.MaxObs
+$CDamp         = [double]$settings.CDamp
+$DDamp         = [double]$settings.DDamp
+$CCore         = [double]$settings.CCore
+$SlideHeadOn   = [double]$settings.SlideHeadOn
+$LookGapShift  = [double]$settings.LookGapShift
 $AirlinkBands     = @($settings.AirlinkBands | Where-Object { "$_".Trim() -ne '' })
 $AirlinkBandwidth = @($settings.AirlinkBandwidth | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
 $VideoMode        = "$($settings.VideoMode)".Trim()
@@ -286,6 +316,13 @@ if ($NeighbourGap -lt 0) { throw "NeighbourGap must be >= 0 (0 disables the neig
 if ($NeighbourDecel -le 0) { throw "NeighbourDecel must be > 0 (got $NeighbourDecel)" }
 if ($EllipseMaxExcess -lt 0) { throw "EllipseMaxExcess must be >= 0 (0 = footprints only) (got $EllipseMaxExcess)" }
 if ($EllipseCap -lt 1 -or $EllipseCap -gt 2) { throw "EllipseCap must be in [1, 2] (got $EllipseCap)" }
+if ($C2Beta -lt 0 -or $C2Beta -gt 1) { throw "C2Beta must be in [0, 1] (got $C2Beta)" }
+if ($MaxObs -lt 0) { throw "MaxObs must be >= 0 (0 = no ceiling) (got $MaxObs)" }
+if ($CDamp -lt 0 -or $CDamp -gt 0.5) { throw "CDamp must be in [0, 0.5] (got $CDamp)" }
+if ($DDamp -lt 0) { throw "DDamp must be >= 0 (0 disables the damper) (got $DDamp)" }
+if ($CCore -lt 0 -or $CCore -gt 5) { throw "CCore must be in [0, 5] (got $CCore)" }
+if ($SlideHeadOn -lt 0 -or $SlideHeadOn -gt 1.5) { throw "SlideHeadOn must be in [0, 1.5] (got $SlideHeadOn)" }
+if ($LookGapShift -lt 0 -or $LookGapShift -gt 45) { throw "LookGapShift must be in [0, 45] (got $LookGapShift)" }
 if ($NeighbourGap -gt 0 -and $NeighbourGap -le $MinSeparation) {
     Write-Host ("[dji-flocking] WARNING: NeighbourGap $NeighbourGap m is not above " +
                 "MinSeparation $MinSeparation m - pairs held at the gap will trip " +
@@ -323,6 +360,8 @@ Write-Host ("[dji-flocking] config $Config -> drones=$Drones slow=$Slow gimbal=$
             "dObs=$DObs r0Obs=$R0Obs cObs=$CObs " +
             "dShield=$DShield neighbourGap=$NeighbourGap neighbourDecel=$NeighbourDecel " +
             "ellipseMaxExcess=$EllipseMaxExcess ellipseCap=$EllipseCap " +
+            "c2Beta=$C2Beta maxObs=$MaxObs cDamp=$CDamp dDamp=$DDamp cCore=$CCore " +
+            "slideHeadOn=$SlideHeadOn lookGapShift=$LookGapShift " +
             "httpPort=$HttpPort cmdPath=$CmdPathDesc airlink=$AirlinkDesc " +
             "linkScan=$LinkScan airlinkMode=$(if ($AirlinkMode) { $AirlinkMode } else { 'unchanged' }) recordDir=$RecordingDir recordMax=${RecordMaxSeconds}s")
 
@@ -395,6 +434,14 @@ if ($NeighbourDecel -ne 1.5) { $ShieldArg += " --neighbour-decel " + (Inv $Neigh
 # Obstacle ellipses (script defaults 5 m / 1.5; 0 m = footprints only).
 if ($EllipseMaxExcess -ne 5.0) { $ShieldArg += " --ellipse-max-excess " + (Inv $EllipseMaxExcess) }
 if ($EllipseCap -ne 1.5)     { $ShieldArg += " --ellipse-cap " + (Inv $EllipseCap) }
+# Terms ported from the Unity sim (script defaults below; 0 turns one off).
+if ($C2Beta -ne 0.5)         { $ShieldArg += " --c2-beta " + (Inv $C2Beta) }
+if ($MaxObs -ne 0.0)         { $ShieldArg += " --max-obs " + (Inv $MaxObs) }
+if ($CDamp -ne 0.4)          { $ShieldArg += " --c-damp " + (Inv $CDamp) }
+if ($DDamp -ne 8.0)          { $ShieldArg += " --d-damp " + (Inv $DDamp) }
+if ($CCore -ne 0.0)          { $ShieldArg += " --c-core " + (Inv $CCore) }
+if ($SlideHeadOn -ne 0.8)    { $ShieldArg += " --slide-head-on " + (Inv $SlideHeadOn) }
+if ($LookGapShift -ne 15.0)  { $ShieldArg += " --look-gap-shift " + (Inv $LookGapShift) }
 
 # One-shot AirLink / camera-stream setup at startup (empty = send nothing,
 # leaving every link on DJI's own auto selection). NOTE: "send nothing" is not

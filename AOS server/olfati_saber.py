@@ -12,8 +12,19 @@ one importable place:
                            axis-aligned rectangular virtual obstacles, real
                            building-footprint polygons, and one geofence
                            polygon repelling inward from its edges.
+  - `close_damping`      — the C# close-range damper (c_damp / d_damp).
+  - `core_force`, `CoreRadiusFilter` — the C# hollow swarm core (a virtual
+                           β-agent cylinder on the centroid).
   - Geometry helpers     — lat/lon → local-metres conversion for shapes,
                            closest-point-on-rect/polygon, point-in-polygon.
+
+UNITS OF EVERY FORCE-LAW OUTPUT: the sim adds these terms to each drone's
+ACCELERATION (m/s²). This controller sends velocity commands (the aircraft
+closes the velocity loop) and ADDS THEM TO THE VELOCITY COMMAND, as if m/s.
+The formulas and gains are the sim's, not rescaled. So a gain the sim states
+in s⁻¹ (c2_beta, c2_core, c_damp: m/s² per m/s) is here m/s of command per m/s
+of the velocity passed in, and a ceiling the sim states in m/s² (max_obs,
+max_core, max_damp) is here m/s.
 
 Frames & units (same conventions as swarm_flocking.py):
   - Shapes are stored/transported in lat/lon degrees (GUI-native, persistence-
@@ -414,6 +425,37 @@ def ellipse_frame(pos, ell):
     return (nx * an - ny * ae, nx * ae + ny * an, dist, inside)
 
 
+def ellipse_frame_mu(pos, ell):
+    """ellipse_frame() plus the β-agent's curvature factor: (out_n, out_e,
+    dist_m, inside, mu), or None on the centre. The first four values are
+    ellipse_frame()'s, bit for bit (the self-check holds the two together).
+
+    mu = rc / (rc + dist), rc the ellipse's radius of curvature at the closest
+    point: R / rho on a circle, 1 at the surface, falling with distance.
+    Inside, mu = 1. It scales the tangential velocity the β-agent keeps
+    (beta_agent_terms). Sim MakeEllipseFrame / swarm_replica.ell_frame."""
+    cn, ce, an, ae, a, b = ell
+    dn, de = pos[0] - cn, pos[1] - ce
+    x = dn * an + de * ae
+    y = -dn * ae + de * an
+    if math.hypot(x, y) < 1e-4:
+        return None
+    X, Y = abs(x), abs(y)
+    inside = (x / a) ** 2 + (y / b) ** 2 < 1.0
+    if inside:
+        gx, gy, dist, mu = X / (a * a), Y / (b * b), 0.0, 1.0
+    else:
+        tx, ty = ellipse_closest(X, Y, a, b)
+        gx, gy = tx / a, ty / b
+        dist = math.hypot(X - a * tx, Y - b * ty)
+        rc = (a * a * ty * ty + b * b * tx * tx) ** 1.5 / (a * b)
+        mu = rc / (rc + dist)
+    g = max(math.hypot(gx, gy), 1e-300)
+    nx = (-1.0 if x < 0 else 1.0) * gx / g
+    ny = (-1.0 if y < 0 else 1.0) * gy / g
+    return (nx * an - ny * ae, nx * ae + ny * an, dist, inside, mu)
+
+
 def point_in_ellipse(pos, ell):
     cn, ce, an, ae, a, b = ell
     dn, de = pos[0] - cn, pos[1] - ce
@@ -673,28 +715,113 @@ class OlfatiSaber:
 
 # ---------- β-agent obstacle / geofence repulsion ----------
 
+def sigma1(z):
+    """Olfati-Saber's σ_1(z) = z / sqrt(1 + z²) (C# Sigma1)."""
+    return z / math.sqrt(1.0 + z * z)
+
+
+def smooth_saturate(v_n, v_e, max_mag):
+    """The sim's smooth vector ceiling, f / sqrt(1 + |f|² / max²): unit gain
+    near zero, 0.707·max at |f| = max, never reaching max. No kink, unlike a
+    clamp. max_mag <= 0 = no ceiling. Returns (v_n, v_e)."""
+    if max_mag <= 0.0:
+        return v_n, v_e
+    s = math.sqrt(1.0 + (v_n * v_n + v_e * v_e) / (max_mag * max_mag))
+    return v_n / s, v_e / s
+
+
+def beta_agent_terms(out_n, out_e, r, mu, vel_n, vel_e, standoff, delta=0.1):
+    """One β-agent's two contributions BEFORE their gains (sim
+    GetObstacleContribution; swarm_replica `rep` / `vmatch`). Shared by the
+    obstacle field and the hollow core, as in the C#.
+
+    Args:
+        out_n, out_e: the frame's unit OUTWARD direction (surface -> drone)
+        r:            distance to the surface, scaled units (0 inside)
+        mu:           curvature factor: 1 for a flat face, R / rho on a
+                      circle, 1 inside
+        vel_n, vel_e: the drone's velocity, m/s, relative to the agent
+        standoff:     range of the field, scaled units (d_obs, or the core's)
+
+    Returns (rep_n, rep_e, vm_n, vm_e, w):
+        w   = rho_h(r / standoff), the UNSQUARED bump (beta_bump): the gate of
+              both terms, 1 at the surface, exactly 0 at r >= standoff.
+        rep = w·(σ_1(r − standoff) − 1)·(−out): along +out, away from the
+              surface (the factor in brackets is <= 0).
+        vm  = w·(mu·(v·t)·t − v), t the tangent: the β-agent's velocity minus
+              the drone's. With mu = 1 it is −w·(v·out)·out: only the part of
+              the velocity along the normal is opposed, INWARD AND OUTWARD
+              alike (the outward half is what stops the rebound), and motion
+              along the surface is untouched.
+    """
+    w = beta_bump(r, standoff, delta)
+    if w <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    phi = w * (sigma1(r - standoff) - 1.0)          # <= 0
+    t_n, t_e = -out_e, out_n
+    v_t = vel_n * t_n + vel_e * t_e
+    return (-phi * out_n, -phi * out_e,
+            w * (mu * v_t * t_n - vel_n), w * (mu * v_t * t_e - vel_e), w)
+
+
 class ObstacleAvoidance:
     """2D port of Unity `OlfatiSaber.cs::GetObstacleForce` for axis-aligned
-    rectangular virtual obstacles and one geofence polygon (whose edges repel
-    inward with the same β-agent kernel). Stateless — one instance serves the
-    whole swarm.
+    rectangular virtual obstacles, footprint polygons, avoidance ellipses and
+    one geofence polygon (whose edges repel inward with the same β-agent
+    kernel). Stateless — one instance serves the whole swarm.
+
+    The force on one drone, summed over the obstacles in range (the C#
+    return line, and swarm_replica's `obs`):
+
+        smooth_saturate(c_obs·Σ rep + c2_beta·Σ vm, max_obs)
+
+    with rep / vm from beta_agent_terms on each obstacle's FRAME: its unit
+    outward direction, the distance to its surface, and its curvature factor
+    mu (1 for rectangles, footprint polygons and geofence edges, which are
+    flat; rc / (rc + d) for an ellipse).
 
     UNITS: `d_obs_m` (repulsion cutoff) and `r0_obs_m` (detection radius) are
     PHYSICAL metres — what the operator thinks in — divided by `scale`
     internally so the kernel runs in the same scaled regime as the cohesion
-    math. With the defaults (d_obs_m=5, c_obs=4.3) the push is ~6.2 m/s at
-    contact, decaying smoothly to exactly 0 at 5 m — commensurate with
-    MAX_CMD_MPS = 6.0 and the ~1 m/s cohesion corrections.
+    math. The output is ADDED TO THE VELOCITY COMMAND as m/s (the sim adds it
+    as m/s²; see the module docstring). So:
+      - `c_obs` is m/s of command at full repulsion strength. With the
+        defaults (d_obs_m=5, c_obs=4.3) the push is ~6.2 m/s at contact,
+        decaying smoothly to exactly 0 at 5 m.
+      - `c2_beta` (sim: s⁻¹) is m/s of command per m/s of the velocity
+        passed in. 0 (the default) = no velocity match.
+      - `max_obs` (sim: MaxObstacleAccel, m/s²) is the ceiling of the summed
+        force in m/s. 0 (the default) = no ceiling.
 
-    The C# ObsVel virtual-agent velocity term uses the SAME `c_vm` gain as the
-    cohesion velocity consensus (OlfatiSaber.cs line `c_obs * ObsCoh +
-    c_vm * ObsVel`); pass the swarm's c_vm here to match. The real flights run
-    c_vm = 0, so it is inert unless deliberately enabled.
+    THE GATE IS THE UNSQUARED BUMP (beta_bump; C# GetBetaBump), since the
+    sim's 2026-09-08 fix. Until then this class used GetNeighbourWeight,
+    which squares it: at 0.9·d_obs the squared form is ~30x smaller, so the
+    outer part of the field was dead and the push appeared from nowhere near
+    the surface. Cohesion (OlfatiSaber above) keeps the squared form.
+
+    `c_vm` IS ACCEPTED AND IGNORED. It used to gain an ObsVel term here (the
+    sim's pre-September formulation, which shared the cohesion's c_vm and
+    was inert in every real flight because c_vm = 0). The velocity match now
+    has its own gain, `c2_beta`, and the sim's current formulation. The
+    argument stays so existing callers keep working.
+
+    Semantics the sim does not have, kept from before:
+      - A drone INSIDE a rectangle or polygon is ejected toward the nearest
+        edge at full strength (frame: out = toward that edge, distance 0,
+        mu 1). The sim pushes out from the footprint's circle centre.
+      - The geofence repels INWARD only (frame: out = nearest edge -> drone)
+        and is silent outside: a breach is the caller's hard failsafe.
+      The velocity match uses the same frames with no special case. So
+      inside an obstacle it opposes, at full weight, the velocity along the
+      way-out line (both ways: it slows a drone going deeper, and it limits
+      the ejection speed), and at the geofence it opposes the velocity
+      across the nearest edge. Motion along the edge is never opposed.
     """
 
     def __init__(self, d_obs_m=5.0, r0_obs_m=6.0, c_obs=4.3,
                  c_vm=0.0, delta=0.1, scale=10.0, d_shield_m=0.0,
-                 ellipse_cap=DEFAULT_ELLIPSE_CAP, ellipse_max_excess_m=0.0):
+                 ellipse_cap=DEFAULT_ELLIPSE_CAP, ellipse_max_excess_m=0.0,
+                 c2_beta=0.0, max_obs=0.0):
         self.scale    = scale
         # Command-shield range, PHYSICAL metres (0 = off): see shield_frames.
         # Not scaled: it is a braking distance, not a kernel width.
@@ -707,17 +834,20 @@ class ObstacleAvoidance:
         self.d_obs    = d_obs_m / scale     # kernel cutoff, scaled units
         self.r0_obs   = r0_obs_m / scale    # detection radius, scaled units
         self.c_obs    = c_obs
-        self.c_vm     = c_vm
+        self.c_vm     = c_vm                # stored, NOT used (class docstring)
+        self.c2_beta  = c2_beta             # velocity-match gain, 0 = off
+        self.max_obs  = max_obs             # ceiling of the sum, 0 = none
         self.delta    = delta
 
     # C# Sigma1(z) = z / sqrt(1 + z²)
     @staticmethod
     def Sigma1(z):
-        return z / math.sqrt(1.0 + z * z)
+        return sigma1(z)
 
-    # C# GetNeighbourWeight(r, r0) — same bump as OlfatiSaber's (kept local so
-    # this class stays self-contained and independently testable).
     def GetNeighbourWeight(self, r, r0):
+        """C# GetNeighbourWeight(r, r0): the SQUARED bump. No longer the
+        obstacle gate (class docstring); kept for callers that still read
+        it."""
         r_ratio = r / r0
         if r_ratio < self.delta:
             return 1.0
@@ -726,80 +856,43 @@ class ObstacleAvoidance:
             return (0.5 * (1.0 + math.cos(arg))) ** 2
         return 0.0
 
-    def GetObstacleRepulsion(self, r):
-        """C# GetObstacleRepulsion(r):
-        GetNeighbourWeight(r, d_obs)·(Sigma1(r − d_obs) − 1). Always <= 0;
-        exactly 0 for r >= d_obs (the bump cuts). `r` in scaled units."""
-        return (self.GetNeighbourWeight(r, self.d_obs)
-                * (self.Sigma1(r - self.d_obs) - 1.0))
+    def GetObstacleRepulsion(self, r, standoff=None):
+        """C# GetObstacleRepulsion(r[, standoff]), φ_β:
+        GetBetaBump(r, standoff)·(Sigma1(r − standoff) − 1). Always <= 0;
+        exactly 0 for r >= standoff (the bump cuts). `r` and `standoff` in
+        scaled units; standoff defaults to d_obs."""
+        if standoff is None:
+            standoff = self.d_obs
+        return (beta_bump(r, standoff, self.delta)
+                * (sigma1(r - standoff) - 1.0))
 
-    def beta_force(self, pos_ne, vel_ne, closest_ne, inside=False):
-        """One β-agent contribution from a closest obstacle point.
+    # ---- frames: (out_n, out_e, r, mu), or None when the shape is out of
+    # range or gives no direction. `out` is the unit outward direction, `r`
+    # the distance to the surface in scaled units (0 inside), mu the
+    # curvature factor (beta_agent_terms).
 
-        Args:
-            pos_ne:     drone (n, e) metres
-            vel_ne:     drone (vn, ve) m/s world frame
-            closest_ne: (n, e) of the closest point on the obstacle boundary
-            inside:     True when the drone is INSIDE a rect — repulsion is
-                        then maximal and flipped to push OUT toward that
-                        nearest-edge point instead of away from it.
-
-        Returns (fn, fe) world N/E m/s: c_obs·ObsCoh + c_vm·ObsVel
-        (the C# GetObstacleForce return line).
-        """
-        dn = closest_ne[0] - pos_ne[0]
-        de = closest_ne[1] - pos_ne[1]
+    def _flat_frame(self, pos_ne, closest_ne, inside):
+        """The frame of a flat face from its closest boundary point."""
+        dn = pos_ne[0] - closest_ne[0]
+        de = pos_ne[1] - closest_ne[1]
         dist_m = math.hypot(dn, de)
+        if dist_m <= 1e-9:
+            return None         # on the boundary: no defined direction
         if inside:
-            r = 0.0
-        else:
-            r = dist_m / self.scale
-            if r >= self.r0_obs:
-                return 0.0, 0.0
-        if dist_m > 1e-9:
-            un = dn / dist_m
-            ue = de / dist_m
-        else:
-            return 0.0, 0.0  # degenerate (on the boundary): no defined direction
-        rep = self.GetObstacleRepulsion(r)   # <= 0
-        if inside:
-            rep = -rep                   # push TOWARD the nearest edge (= out)
-        coh_n = rep * un
-        coh_e = rep * ue
+            # Inside: full strength, and "out" is toward the nearest edge.
+            return (-dn / dist_m, -de / dist_m, 0.0, 1.0)
+        r = dist_m / self.scale
+        if r >= self.r0_obs:
+            return None
+        return (dn / dist_m, de / dist_m, r, 1.0)
 
-        # Unity's virtual β-agent velocity term (velocities scaled like the
-        # positions so s/s_der match the C# scaled frame; inert at gain 0).
-        vel_n = 0.0
-        vel_e = 0.0
-        if self.c_vm != 0.0:
-            vn_s = vel_ne[0] / self.scale
-            ve_s = vel_ne[1] / self.scale
-            s = 1.0 / (r + 1.0)
-            s_der = (vn_s * un + ve_s * ue) / ((1.0 + r) ** 2)
-            # vel_obs = s*v - (s_der/s)*u ; ObsVel = vel_obs - v  (scaled), then
-            # back to physical m/s.
-            vel_n = ((s - 1.0) * vn_s - (s_der / s) * un) * self.scale
-            vel_e = ((s - 1.0) * ve_s - (s_der / s) * ue) * self.scale
-
-        return (self.c_obs * coh_n + self.c_vm * vel_n,
-                self.c_obs * coh_e + self.c_vm * vel_e)
-
-    def rect_force(self, pos_ne, vel_ne, rect_ne):
-        """Repulsion from one axis-aligned rect (n_min, n_max, e_min, e_max)."""
+    def _rect_frame(self, pos_ne, rect_ne):
         cn, ce, inside = closest_point_on_rect(pos_ne[0], pos_ne[1], rect_ne)
-        return self.beta_force(pos_ne, vel_ne, (cn, ce), inside=inside)
+        return self._flat_frame(pos_ne, (cn, ce), inside)
 
-    def poly_force(self, pos_ne, vel_ne, poly_ne):
-        """Repulsion from one arbitrary footprint polygon [(n, e), ...].
-
-        This is the rect_force semantic, NOT the fence one: it repels from
-        outside and ejects from inside. (fence_force is the inverse — silent
-        outside, because leaving the geofence is handled as a hard breach by
-        the caller, not as a force.) Concave footprints — courtyards, L-shaped
-        blocks — are fine: point_in_polygon is an even-odd ray cast and
-        closest_point_on_polygon scans every edge."""
+    def _poly_frame(self, pos_ne, poly_ne):
         if len(poly_ne) < 3:
-            return 0.0, 0.0
+            return None
         n, e = pos_ne[0], pos_ne[1]
         # Bounding-box reject before the O(V) edge scan. min/max over the
         # vertices costs no sqrt; the scan costs a hypot per edge. Buildings
@@ -818,49 +911,147 @@ class ObstacleAvoidance:
         r0_m = self.r0_obs * self.scale
         if (n < n_min - r0_m or n > n_max + r0_m
                 or e < e_min - r0_m or e > e_max + r0_m):
-            return 0.0, 0.0
+            return None
         inside = point_in_polygon(n, e, poly_ne)
         cn, ce, _ = closest_point_on_polygon(n, e, poly_ne)
-        return self.beta_force(pos_ne, vel_ne, (cn, ce), inside=inside)
+        return self._flat_frame(pos_ne, (cn, ce), inside)
 
-    def ell_force(self, pos_ne, vel_ne, ell_ne):
-        """Repulsion from one avoidance ellipse (cn, ce, an, ae, a, b): the
-        rect_force semantic on the ellipse's frame (ellipse_frame), so the
-        push is along the CURVED normal and a drone approaching off the axis
-        is turned round instead of stalled. Inside, it is the full ejection
-        along the gradient. The velocity term uses the normal too (inert at
-        the fleet's c_vm = 0)."""
-        cn, ce, an, ae, a, b = ell_ne
+    def _ell_frame(self, pos_ne, ell_ne):
+        cn, ce, _an, _ae, a, _b = ell_ne
         r0_m = self.r0_obs * self.scale
         if (abs(pos_ne[0] - cn) > a + r0_m or abs(pos_ne[1] - ce) > a + r0_m):
-            return 0.0, 0.0
-        fr = ellipse_frame(pos_ne, ell_ne)
+            return None
+        fr = ellipse_frame_mu(pos_ne, ell_ne)
         if fr is None:
-            return 0.0, 0.0
-        on, oe, dist, inside = fr
-        # beta_force wants the closest boundary point; on the ellipse that is
-        # dist along -out from the drone (inside: any point along +out, it
-        # only uses the direction).
+            return None
+        on, oe, dist_m, inside, mu = fr
         if inside:
-            return self.beta_force(pos_ne, vel_ne,
-                                   (pos_ne[0] + on, pos_ne[1] + oe),
-                                   inside=True)
-        return self.beta_force(pos_ne, vel_ne,
-                               (pos_ne[0] - on * dist, pos_ne[1] - oe * dist))
+            return (on, oe, 0.0, 1.0)
+        r = dist_m / self.scale
+        if r >= self.r0_obs:
+            return None
+        return (on, oe, r, mu)
+
+    def _fence_frame(self, pos_ne, poly_ne):
+        if len(poly_ne) < 3:
+            return None
+        if not point_in_polygon(pos_ne[0], pos_ne[1], poly_ne):
+            return None
+        cn, ce, _ = closest_point_on_polygon(pos_ne[0], pos_ne[1], poly_ne)
+        # Seen from inside the fence the boundary is an obstacle seen from
+        # outside it: out = boundary -> drone, i.e. inward.
+        return self._flat_frame(pos_ne, (cn, ce), False)
+
+    def beta_frames(self, pos_ne, rects_ne, fence_ne=None, polys_ne=None,
+                    ells_ne=None):
+        """Every β-agent frame acting on one drone: [(out_n, out_e, r, mu)],
+        rectangles, then polygons, then ellipses, then the geofence. Same
+        arguments as GetObstacleForce, which sums over this list."""
+        frames = []
+        for rect in rects_ne:
+            fr = self._rect_frame(pos_ne, rect)
+            if fr is not None:
+                frames.append(fr)
+        for poly in (polys_ne or ()):
+            fr = self._poly_frame(pos_ne, poly)
+            if fr is not None:
+                frames.append(fr)
+        for ell in (ells_ne or ()):
+            fr = self._ell_frame(pos_ne, ell)
+            if fr is not None:
+                frames.append(fr)
+        if fence_ne:
+            fr = self._fence_frame(pos_ne, fence_ne)
+            if fr is not None:
+                frames.append(fr)
+        return frames
+
+    def frame_force(self, frame, vel_ne):
+        """One frame's c_obs·rep + c2_beta·vm, BEFORE the max_obs ceiling
+        (which applies to the sum over frames, not to each). None -> (0, 0)."""
+        if frame is None:
+            return 0.0, 0.0
+        rep_n, rep_e, vm_n, vm_e, _ = beta_agent_terms(
+            frame[0], frame[1], frame[2], frame[3], vel_ne[0], vel_ne[1],
+            self.d_obs, self.delta)
+        return (self.c_obs * rep_n + self.c2_beta * vm_n,
+                self.c_obs * rep_e + self.c2_beta * vm_e)
+
+    def beta_force(self, pos_ne, vel_ne, closest_ne, inside=False):
+        """One flat β-agent contribution from a closest obstacle point.
+
+        Args:
+            pos_ne:     drone (n, e) metres
+            vel_ne:     drone (vn, ve) m/s world frame
+            closest_ne: (n, e) of the closest point on the obstacle boundary
+            inside:     True when the drone is INSIDE the obstacle — repulsion
+                        is then maximal and pushes OUT toward that
+                        nearest-edge point instead of away from it.
+
+        Returns (fn, fe) world N/E m/s: c_obs·rep + c2_beta·vm for this one
+        agent, before the max_obs ceiling.
+        """
+        return self.frame_force(
+            self._flat_frame(pos_ne, closest_ne, inside), vel_ne)
+
+    def rect_force(self, pos_ne, vel_ne, rect_ne):
+        """One axis-aligned rect (n_min, n_max, e_min, e_max): repelled from
+        outside, ejected toward the nearest edge from inside. Before the
+        max_obs ceiling."""
+        return self.frame_force(self._rect_frame(pos_ne, rect_ne), vel_ne)
+
+    def poly_force(self, pos_ne, vel_ne, poly_ne):
+        """One arbitrary footprint polygon [(n, e), ...]. Before the max_obs
+        ceiling.
+
+        This is the rect_force semantic, NOT the fence one: it repels from
+        outside and ejects from inside. (fence_force is the inverse — silent
+        outside, because leaving the geofence is handled as a hard breach by
+        the caller, not as a force.) Concave footprints — courtyards, L-shaped
+        blocks — are fine: point_in_polygon is an even-odd ray cast and
+        closest_point_on_polygon scans every edge."""
+        return self.frame_force(self._poly_frame(pos_ne, poly_ne), vel_ne)
+
+    def ell_force(self, pos_ne, vel_ne, ell_ne):
+        """One avoidance ellipse (cn, ce, an, ae, a, b): the rect_force
+        semantic on the ellipse's frame (ellipse_frame_mu), so the push is
+        along the CURVED normal and a drone approaching off the axis is turned
+        round instead of stalled. Inside, it is the full ejection along the
+        gradient. The velocity match keeps mu of the tangential velocity
+        (mu = rc / (rc + d), 1 at the surface). Before the max_obs ceiling."""
+        return self.frame_force(self._ell_frame(pos_ne, ell_ne), vel_ne)
 
     def fence_force(self, pos_ne, vel_ne, poly_ne):
         """Soft inward repulsion from the geofence edges, ONLY while inside
-        the polygon. The closest boundary point acts as the β-agent: u points
-        toward the boundary and repulsion() <= 0 flips the force inward — the
-        same formula as an obstacle seen from outside. Outside the polygon
-        returns (0, 0): the hard breach handling is the caller's job, not a
-        force."""
-        if len(poly_ne) < 3:
-            return 0.0, 0.0
-        if not point_in_polygon(pos_ne[0], pos_ne[1], poly_ne):
-            return 0.0, 0.0
-        cn, ce, _ = closest_point_on_polygon(pos_ne[0], pos_ne[1], poly_ne)
-        return self.beta_force(pos_ne, vel_ne, (cn, ce), inside=False)
+        the polygon: the nearest edge is a flat β-agent seen from its open
+        side. Outside the polygon returns (0, 0): the hard breach handling is
+        the caller's job, not a force. Before the max_obs ceiling."""
+        return self.frame_force(self._fence_frame(pos_ne, poly_ne), vel_ne)
+
+    def GetObstacleForceProx(self, pos_ne, vel_ne, rects_ne, fence_ne=None,
+                             polys_ne=None, ells_ne=None):
+        """GetObstacleForce plus the drone's obstacle proximity, in one pass.
+
+        Returns (fn, fe, prox). prox is the largest bump w over every frame
+        (sim lastObstacleProximity): 0 clear of every obstacle and of the
+        geofence, 1 at a surface or inside an obstacle. core_force() fades
+        the hollow core by (1 − prox), so an obstacle always wins."""
+        rep_n = rep_e = vm_n = vm_e = prox = 0.0
+        for out_n, out_e, r, mu in self.beta_frames(
+                pos_ne, rects_ne, fence_ne, polys_ne, ells_ne):
+            a_n, a_e, b_n, b_e, w = beta_agent_terms(
+                out_n, out_e, r, mu, vel_ne[0], vel_ne[1], self.d_obs,
+                self.delta)
+            rep_n += a_n
+            rep_e += a_e
+            vm_n += b_n
+            vm_e += b_e
+            if w > prox:
+                prox = w
+        fn, fe = smooth_saturate(self.c_obs * rep_n + self.c2_beta * vm_n,
+                                 self.c_obs * rep_e + self.c2_beta * vm_e,
+                                 self.max_obs)
+        return fn, fe, prox
 
     def GetObstacleForce(self, pos_ne, vel_ne, rects_ne, fence_ne=None,
                          polys_ne=None, ells_ne=None):
@@ -870,7 +1061,8 @@ class ObstacleAvoidance:
 
         Args:
             pos_ne:   (n, e) metres
-            vel_ne:   (vn, ve) m/s world frame
+            vel_ne:   (vn, ve) m/s world frame. Read only by the velocity
+                      match (c2_beta); irrelevant at c2_beta = 0.
             rects_ne: iterable of (n_min, n_max, e_min, e_max) rects
             fence_ne: [(n, e), ...] geofence polygon or None
             polys_ne: iterable of [(n, e), ...] footprint polygons, or None.
@@ -882,26 +1074,11 @@ class ObstacleAvoidance:
                       ONLY here, not also as its rect or polygon.
 
         Returns (fn, fe) world N/E m/s to be added to the drone's command
-        (before the caller's magnitude clamp)."""
-        total_n = 0.0
-        total_e = 0.0
-        for rect in rects_ne:
-            fn, fe = self.rect_force(pos_ne, vel_ne, rect)
-            total_n += fn
-            total_e += fe
-        for poly in (polys_ne or ()):
-            fn, fe = self.poly_force(pos_ne, vel_ne, poly)
-            total_n += fn
-            total_e += fe
-        for ell in (ells_ne or ()):
-            fn, fe = self.ell_force(pos_ne, vel_ne, ell)
-            total_n += fn
-            total_e += fe
-        if fence_ne:
-            fn, fe = self.fence_force(pos_ne, vel_ne, fence_ne)
-            total_n += fn
-            total_e += fe
-        return total_n, total_e
+        (before the caller's magnitude clamp): the class docstring's sum,
+        under the max_obs ceiling. GetObstacleForceProx also returns the
+        proximity."""
+        return self.GetObstacleForceProx(pos_ne, vel_ne, rects_ne, fence_ne,
+                                         polys_ne, ells_ne)[:2]
 
     # Back-compat alias (pre-C#-naming callers)
     compute = GetObstacleForce
@@ -1039,7 +1216,7 @@ def neighbour_shield(v_n, v_e, self_pos, neighbours, decel, gap_m,
     Units are physical: metres, m/s, m/s². decel <= 0 or gap_m <= 0 = off.
     `vel_ne` is whatever velocity the caller trusts for the neighbour; the
     controller passes the neighbour's last SENT command, which it knows
-    exactly, rather than telemetry vx/vy (fresh at only ~1-2 Hz)."""
+    exactly, rather than telemetry vx/vy (which shows a command ~0.8 s late)."""
     if decel <= 0.0 or gap_m <= 0.0:
         return v_n, v_e
     c_n, c_e = v_n, v_e
@@ -1069,6 +1246,216 @@ def neighbour_shield(v_n, v_e, self_pos, neighbours, decel, gap_m,
         r_n *= before / after
         r_e *= before / after
     return r_n, r_e
+
+
+# ---------- close-range damper + hollow swarm core ----------
+# Ported from the Unity sim (vr_swarm_simulation OlfatiSaber.cs
+# GetSwarmAcceleration's closeDamping and GetCoreForce, SwarmPlaneController.cs
+# UpdateCoreRadius; Python mirror Assets/Scripts/swarm/Bench/swarm_replica.py
+# swarm_terms `damp` / `core` and Sim.step). Both are OFF unless the caller
+# asks: a zero gain returns exactly (0, 0). Outputs are added to the velocity
+# command as m/s (the sim: m/s²; see the module docstring).
+
+def close_damping(self_pos, self_vel, neighbours, c_damp, d_damp_m,
+                  max_damp=0.0, frames=(), delta=0.1):
+    """The close-range damper on one drone (sim c_damp / d_damp /
+    MaxDampAccel): for each neighbour closer than `d_damp_m` whose range is
+    CLOSING,
+
+        c_damp · beta_bump(dist, d_damp_m) · range_rate · unit(self -> neighbour)
+
+    range_rate = (v_neighbour − v_self)·unit < 0, so each term points AWAY
+    from the neighbour. A pair moving apart or in parallel gets exactly
+    nothing; there is no position term, so it cannot move the lattice's
+    spacing; and the two drones of a pair get equal and opposite terms. The
+    sum is saturated at `max_damp` (smooth_saturate; 0 = no ceiling) and then
+    projected out of the obstacle shield frames (remove_inward), so it never
+    pushes a drone into an obstacle the stick shield is holding it off.
+
+    Args:
+        self_pos, self_vel: (n, e) metres, (vn, ve) m/s
+        neighbours: iterable of ((n, e), (vn, ve)), as the cohesion takes.
+                    The velocities are whatever the caller trusts (see
+                    neighbour_shield); self and neighbours must use the same
+                    source, or a pair's terms are not equal and opposite.
+        c_damp:     gain, m/s of command per m/s of closing speed (sim: s⁻¹).
+                    <= 0 = off.
+        d_damp_m:   range, PHYSICAL metres (sim d_damp · scaleFactor).
+                    <= 0 = off.
+        max_damp:   ceiling of the sum, m/s. 0 = none.
+        frames:     ObstacleAvoidance.shield_frames() for this drone.
+
+    Returns (n, e) m/s."""
+    if c_damp <= 0.0 or d_damp_m <= 0.0:
+        return 0.0, 0.0
+    sn, se = self_pos
+    vn, ve = self_vel
+    f_n = 0.0
+    f_e = 0.0
+    for (pn, pe), (wn, we) in neighbours:
+        dn = pn - sn
+        de = pe - se
+        d = math.hypot(dn, de)
+        if d < 1e-6 or d >= d_damp_m:
+            continue            # coincident: no line of sight (as cohesion)
+        un = dn / d
+        ue = de / d
+        rate = (wn - vn) * un + (we - ve) * ue
+        if rate < 0.0:
+            g = c_damp * beta_bump(d, d_damp_m, delta) * rate
+            f_n += g * un
+            f_e += g * ue
+    f_n, f_e = smooth_saturate(f_n, f_e, max_damp)
+    return remove_inward(f_n, f_e, frames)
+
+
+def core_force(pos, vel, centre, core_vel, core_radius_m, standoff_m,
+               c_core, c2_core=0.0, max_core=0.0, prox=0.0,
+               fallback_dir=(1.0, 0.0), scale=10.0, delta=0.1):
+    """The hollow swarm core's force on one drone (sim GetCoreForce): a
+    virtual β-agent CYLINDER of radius `core_radius_m` standing on the swarm
+    centroid and moving with the swarm. It makes the middle of the swarm cost
+    energy, so the drones settle on a ring.
+
+        smooth_saturate((c_core·rep + c2_core·vm)·(1 − prox), max_core)
+
+    rep / vm are beta_agent_terms on the cylinder's frame: out = centre ->
+    drone, distance = max(rho − R, 0), mu = min(R / rho, 1), standoff
+    `standoff_m`, and the velocity RELATIVE TO `core_vel`. A drone within the
+    radius gets the full flat push (distance 0); beyond R + standoff the
+    force is exactly 0.
+
+    Args:
+        pos, vel:      the drone's (n, e) metres and (vn, ve) m/s
+        centre:        the core's (n, e): the flock's centroid
+        core_vel:      the core's (vn, ve): the flock's mean velocity (sim
+                       coreRelativeVelocity on), so uniform swarm motion is
+                       not opposed. (0.0, 0.0) gives the sim's static form.
+        core_radius_m: PHYSICAL metres (CoreRadiusFilter). <= 0 = off.
+        standoff_m:    range of the field beyond the radius, PHYSICAL metres:
+                       the sim's coreStandoffRatio (0.5) × d_ref × scale.
+                       Floored at 1e-3 scaled units, as in the sim.
+        c_core:        repulsion gain, m/s of command at full strength.
+                       <= 0 = off.
+        c2_core:       velocity-match gain, m/s per m/s (sim: s⁻¹). 0 = none.
+        max_core:      ceiling, m/s. 0 = none. Keep it BELOW max_obs: with
+                       the prox fade, that is what lets an obstacle win.
+        prox:          this drone's obstacle proximity, 0..1, from
+                       ObstacleAvoidance.GetObstacleForceProx.
+        fallback_dir:  the outward direction for a drone within 1e-4 m of the
+                       centre, where the geometry gives none. Give each drone
+                       its own (the sim: its heading), so two drones on the
+                       centre do not leave along one ray. Normalised here; a
+                       zero vector gives no force there.
+        scale:         metres per scaled unit, as everywhere in this file.
+
+    Returns (n, e) m/s. Exactly (0, 0) when off, before `centre` or
+    `core_vel` are read (so CoreRadiusFilter's empty-flock result can be
+    passed straight in).
+
+    Not in plane (wall) mode: the sim never runs the core there."""
+    if core_radius_m <= 0.0 or c_core <= 0.0:
+        return 0.0, 0.0
+    dn = pos[0] - centre[0]
+    de = pos[1] - centre[1]
+    rho = math.hypot(dn, de)
+    if rho < 1e-4:
+        fl = math.hypot(fallback_dir[0], fallback_dir[1])
+        if fl < 1e-4:
+            return 0.0, 0.0
+        out_n = fallback_dir[0] / fl
+        out_e = fallback_dir[1] / fl
+        mu = 1.0                # on the axis: as deep inside as it can get
+        r = 0.0
+    else:
+        out_n = dn / rho
+        out_e = de / rho
+        mu = min(core_radius_m / rho, 1.0)
+        r = max(rho - core_radius_m, 0.0) / scale
+    standoff = max(standoff_m / scale, 1e-3)
+    rep_n, rep_e, vm_n, vm_e, _ = beta_agent_terms(
+        out_n, out_e, r, mu, vel[0] - core_vel[0], vel[1] - core_vel[1],
+        standoff, delta)
+    fade = 1.0 - min(max(prox, 0.0), 1.0)
+    return smooth_saturate((c_core * rep_n + c2_core * vm_n) * fade,
+                           (c_core * rep_e + c2_core * vm_e) * fade,
+                           max_core)
+
+
+class CoreRadiusFilter:
+    """The hollow core's radius and the swarm aggregates it stands on (sim
+    SwarmPlaneController.UpdateCoreRadius / UpdateSwarmAggregates;
+    swarm_replica Sim.step). The one stateful object in this file: one per
+    controller, updated once per control tick.
+
+        radius = fraction × (mean distance of the flock's drones from their
+                             centroid), first-order low-passed
+
+    Measured, not derived from d_ref: the sim found the swarm's settled
+    spacing is about half of d_ref. `fraction` must stay well under 1 (sim
+    default 0.5): a β-agent has a gradient only outside its cylinder, so a
+    core as large as the ring puts every drone in its flat interior.
+
+    The first update after construction or reset() SEEDS the radius (no ramp
+    up from zero), as does every update when filter_time_s <= 0. Call reset()
+    whenever the core is switched off or swarming stops, so the next use
+    starts at the right size and not at a radius left over from before.
+    """
+
+    def __init__(self, fraction=0.5, filter_time_s=2.0):
+        self.fraction = fraction            # sim coreRadiusFraction
+        self.filter_time_s = filter_time_s  # sim coreRadiusFilterTime, s
+        self.radius_m = 0.0
+        self._seeded = False
+
+    def reset(self):
+        """Forget the radius (sim ClearCoreRadius)."""
+        self.radius_m = 0.0
+        self._seeded = False
+
+    def update(self, positions, velocities, dt):
+        """One control tick.
+
+        Args:
+            positions:  [(n, e), ...] metres of the drones IN THE FLOCK this
+                        tick (not the removed or unplaced ones)
+            velocities: [(vn, ve), ...] m/s of the same drones, or None
+            dt:         seconds since the previous update
+
+        Returns (radius_m, (cn, ce), (vn, ve)): the filtered radius, the
+        centroid and the mean velocity ((0, 0) without velocities), for
+        core_force(). With one drone the radius is 0, which is "core off".
+
+        An empty flock resets the filter and returns (0.0, None, None), as
+        the sim clears the radius with no drone alive. A non-finite input
+        returns (0.0, None, None) for this tick and leaves the filter as it
+        was: the state can never hold a NaN."""
+        pts = list(positions)
+        count = len(pts)
+        if count == 0:
+            self.reset()
+            return 0.0, None, None
+        cn = sum(p[0] for p in pts) / count
+        ce = sum(p[1] for p in pts) / count
+        mean_r = sum(math.hypot(p[0] - cn, p[1] - ce) for p in pts) / count
+        vels = list(velocities) if velocities is not None else []
+        if vels:
+            vn = sum(v[0] for v in vels) / len(vels)
+            ve = sum(v[1] for v in vels) / len(vels)
+        else:
+            vn = ve = 0.0
+        target = self.fraction * mean_r
+        if not all(math.isfinite(x) for x in (target, cn, ce, vn, ve, dt)):
+            return 0.0, None, None
+        if not self._seeded or self.filter_time_s <= 0.0:
+            # Seeded, not ramped: the first tick must not spend the filter's
+            # time constant with the core at the wrong size.
+            self.radius_m = target
+            self._seeded = True
+        elif dt > 0.0:
+            alpha = 1.0 - math.exp(-dt / self.filter_time_s)
+            self.radius_m += alpha * (target - self.radius_m)
+        return self.radius_m, (cn, ce), (vn, ve)
 
 
 # ---------- shape validation + shapes.json persistence ----------
@@ -1713,7 +2100,12 @@ def _selftest():
 
     Covers the polygon β-agent force (outside/inside/concave/range), the
     shapes.json v2 schema, and — most importantly — that a v2 file stays
-    readable by a pre-v2 loader.
+    readable by a pre-v2 loader. Then the stick shields, the avoidance
+    ellipses, and the force law ported from the sim: the unsquared obstacle
+    gate, the velocity match (c2_beta), the ceilings, the proximity, the
+    close-range damper, the hollow core and its radius filter, ending with
+    numbers taken from the sim's own replica (swarm_replica.py) so the port
+    cannot drift from it.
     """
     import shutil
     import tempfile
@@ -2168,6 +2560,485 @@ def _selftest():
     check("ellipse: the drawn ring traces the ellipse",
           all(abs(math.hypot(p[0] - ell_ne[0], p[1] - ell_ne[1]) - ell_ne[4])
               < 0.05 for p in ring_ne), ring_ne[:2])
+
+    # ---- obstacle gate: the UNSQUARED bump (sim fix, 2026-09-08) -------
+    avg = ObstacleAvoidance()                   # d_obs 5 m, c_obs 4.3
+    wall_n = (20.0, 30.0, -50.0, 50.0)          # rect, south face at n = 20
+    close_ = lambda a, b, tol=1e-12: abs(a - b) <= tol      # noqa: E731
+
+    def gate(r):                                # the bump the force law used
+        return avg.GetObstacleRepulsion(r) / (sigma1(r - avg.d_obs) - 1.0)
+
+    check("gate: 1 at contact, rho_h in between (not its square)",
+          gate(0.0) == 1.0
+          and close_(gate(0.25), 0.5 * (1.0 + math.cos(math.pi * 0.4 / 0.9)))
+          and close_(gate(0.45), 0.03015368960704584)
+          and gate(0.45) > 20.0 * avg.GetNeighbourWeight(0.45, avg.d_obs),
+          (gate(0.0), gate(0.25), gate(0.45)))
+    check("gate: repulsion values at 0, 2.5 and 4.5 m",
+          close_(avg.GetObstacleRepulsion(0.0), -1.4472135954999579)
+          and close_(avg.GetObstacleRepulsion(0.25), -0.7291498360050664)
+          and close_(avg.GetObstacleRepulsion(0.45), -0.03165949300808752),
+          [avg.GetObstacleRepulsion(r_) for r_ in (0.0, 0.25, 0.45)])
+    check("gate: exactly 0 at d_obs and beyond (still inside r0_obs)",
+          avg.GetObstacleRepulsion(avg.d_obs) == 0.0
+          and avg.GetObstacleRepulsion(0.55) == 0.0
+          and avg.rect_force((15.0, 0.0), (1.0, 1.0), wall_n) == (0.0, 0.0)
+          and avg.rect_force((14.5, 0.0), (1.0, 1.0), wall_n) == (0.0, 0.0))
+    pushes = [-avg.rect_force((20.0 - 0.05 * k, 0.0), (0.0, 0.0), wall_n)[0]
+              for k in range(1, 100)]           # 0.05 .. 4.95 m off the face
+    check("gate: push falls monotonically with distance, > 0 inside d_obs",
+          all(p_ > 0.0 for p_ in pushes)
+          and all(pushes[k] >= pushes[k + 1] for k in range(len(pushes) - 1))
+          and close_(pushes[0], 4.3 * 1.4472135954999579, 0.05), pushes[:3])
+    check("cohesion keeps the squared bump",
+          close_(OlfatiSaber().GetNeighbourWeight(0.55, 1.0), 0.25))
+
+    # ---- c2_beta = 0, max_obs = 0: the force is c_obs * rep exactly ----
+    f = avg.GetObstacleForce((17.0, 0.0), (3.0, -2.0), [wall_n])
+    check("defaults: one wall gives c_obs * phi_beta(r) exactly",
+          f == (4.3 * avg.GetObstacleRepulsion(0.3), 0.0), f)
+    e_sq0 = ellipse_fit([(22.0, -4.0), (22.0, 4.0), (30.0, 4.0), (30.0, -4.0)],
+                        1.5)                     # circle, r = sqrt(32)
+    e_bar0 = ellipse_fit([(22.0, -7.5), (22.0, 7.5), (28.0, 7.5),
+                          (28.0, -7.5)], 1.5)
+    fence50 = [(-50.0, -50.0), (-50.0, 50.0), (50.0, 50.0), (50.0, -50.0)]
+    tri = [(-20.0, -5.0), (-20.0, 5.0), (-10.0, 0.0)]
+    rngf = random.Random(3)
+    exact = True
+    same_as_sum = True
+    vel_free = True
+    hits = 0
+    for _ in range(400):
+        p_ = (rngf.uniform(-55, 55), rngf.uniform(-55, 55))
+        v_ = (rngf.uniform(-6, 6), rngf.uniform(-6, 6))
+        args = (p_, v_, [(-30.0, -22.0, 20.0, 31.0)], fence50, [tri],
+                [e_bar0])
+        rn = re_ = 0.0
+        for o_n, o_e, r_, mu_ in avg.beta_frames(p_, *args[2:]):
+            t_ = beta_agent_terms(o_n, o_e, r_, mu_, v_[0], v_[1], avg.d_obs)
+            rn += t_[0]
+            re_ += t_[1]
+        f = avg.GetObstacleForce(*args)
+        hits += 1 if f != (0.0, 0.0) else 0
+        exact = exact and f == (4.3 * rn, 4.3 * re_)
+        vel_free = vel_free and f == avg.GetObstacleForce(
+            p_, (0.0, 0.0), *args[2:])
+        parts = (avg.rect_force(p_, v_, args[2][0]),
+                 avg.poly_force(p_, v_, tri), avg.ell_force(p_, v_, e_bar0),
+                 avg.fence_force(p_, v_, fence50))
+        same_as_sum = same_as_sum and (
+            close_(f[0], sum(q[0] for q in parts), 1e-9)
+            and close_(f[1], sum(q[1] for q in parts), 1e-9))
+        same_as_sum = same_as_sum and f == avg.GetObstacleForceProx(*args)[:2]
+    check("defaults: force == c_obs * sum(rep) exactly, on %d of 400 "
+          "random points" % hits, exact and hits > 40)
+    check("defaults: the velocity passed in changes nothing", vel_free)
+    check("defaults: total == sum of the per-shape forces", same_as_sum)
+
+    # ---- velocity match (c2_beta): only the normal velocity ------------
+    avb = ObstacleAvoidance(c2_beta=1.6)
+    p_w = (17.0, 0.0)                           # 3 m south of the wall
+    w3 = beta_bump(0.3, 0.5)
+    f0 = avb.GetObstacleForce(p_w, (0.0, 0.0), [wall_n])
+    check("c2_beta: at rest it adds nothing",
+          f0 == avg.GetObstacleForce(p_w, (0.0, 0.0), [wall_n]), f0)
+    f = avb.GetObstacleForce(p_w, (0.0, 3.0), [wall_n])
+    check("c2_beta: motion ALONG a flat wall is not opposed", f == f0, f)
+    f = avb.GetObstacleForce(p_w, (2.0, 3.0), [wall_n])
+    check("c2_beta: only the velocity INTO the wall is opposed",
+          close_(f[0] - f0[0], -1.6 * w3 * 2.0) and f[1] == 0.0, (f, f0))
+    f = avb.GetObstacleForce(p_w, (-2.0, 3.0), [wall_n])
+    check("c2_beta: velocity AWAY from the wall is opposed as hard",
+          close_(f[0] - f0[0], 1.6 * w3 * 2.0) and f[1] == 0.0, (f, f0))
+    f0 = avb.GetObstacleForce(p_w, (0.0, 0.0), [], polys_ne=[
+        [(20.0, -50.0), (20.0, 50.0), (30.0, 50.0), (30.0, -50.0)]])
+    f = avb.GetObstacleForce(p_w, (2.0, 3.0), [], polys_ne=[
+        [(20.0, -50.0), (20.0, 50.0), (30.0, 50.0), (30.0, -50.0)]])
+    check("c2_beta: a footprint polygon's face behaves as the rectangle's",
+          close_(f[0] - f0[0], -1.6 * w3 * 2.0) and close_(f[1], 0.0), f)
+    f0 = avb.GetObstacleForce((47.0, 0.0), (0.0, 0.0), [], fence50)
+    f = avb.GetObstacleForce((47.0, 0.0), (2.0, 3.0), [], fence50)
+    check("c2_beta: at the geofence, only the velocity across the edge",
+          f0[0] < -0.1 and close_(f[0] - f0[0], -1.6 * w3 * 2.0)
+          and close_(f[1], 0.0), (f, f0))
+    check("c2_beta: outside the geofence, still nothing",
+          avb.GetObstacleForce((60.0, 0.0), (2.0, 3.0), [], fence50)
+          == (0.0, 0.0))
+    # Inside the wall rect, 2 m in from its south face: the way out is south.
+    f0 = avb.GetObstacleForce((22.0, 0.0), (0.0, 0.0), [wall_n])
+    f_in = avb.GetObstacleForce((22.0, 0.0), (2.0, 3.0), [wall_n])
+    f_out = avb.GetObstacleForce((22.0, 0.0), (-2.0, 3.0), [wall_n])
+    check("c2_beta: inside an obstacle, full weight along the way out, "
+          "both ways; along the wall untouched",
+          close_(f0[0], -4.3 * 1.4472135954999579)
+          and close_(f_in[0] - f0[0], -3.2) and close_(f_out[0] - f0[0], 3.2)
+          and f_in[1] == 0.0 and f_out[1] == 0.0, (f0, f_in, f_out))
+    # On a circle the beta-agent keeps only mu = R / rho of the tangential
+    # velocity, so (1 - mu) of it is opposed; a flat face has mu = 1.
+    r_c = math.sqrt(32.0)
+    p_c = (26.0 - r_c - 2.0, 0.0)               # 2 m south of the circle
+    w2 = beta_bump(0.2, 0.5)
+    f0 = avb.GetObstacleForce(p_c, (0.0, 0.0), [], ells_ne=[e_sq0])
+    f = avb.GetObstacleForce(p_c, (0.0, 3.0), [], ells_ne=[e_sq0])
+    check("c2_beta: on a circle, (1 - R/rho) of the tangential velocity",
+          close_(f[0], f0[0], 1e-9)
+          and close_(f[1], 1.6 * w2 * (r_c / (r_c + 2.0) - 1.0) * 3.0, 1e-9),
+          (f, f0))
+    rngm = random.Random(5)
+    same4 = True
+    mu_ok = True
+    for _ in range(500):
+        p_ = (rngm.uniform(10, 40), rngm.uniform(-15, 15))
+        for ell_ in (e_sq0, e_bar0):
+            fr4 = ellipse_frame(p_, ell_)
+            fr5 = ellipse_frame_mu(p_, ell_)
+            same4 = same4 and ((fr4 is None and fr5 is None)
+                               or fr5[:4] == fr4)
+            if fr5 is not None:
+                mu_ok = mu_ok and (fr5[4] == 1.0 if fr5[3]
+                                   else 0.0 < fr5[4] <= 1.0)
+        fr5 = ellipse_frame_mu(p_, e_sq0)
+        if fr5 is not None and not fr5[3]:
+            rho_ = math.hypot(p_[0] - e_sq0[0], p_[1] - e_sq0[1])
+            mu_ok = mu_ok and close_(fr5[4], r_c / rho_, 1e-9)
+    check("ellipse_frame_mu: first four values are ellipse_frame's, bit "
+          "for bit", same4)
+    check("ellipse_frame_mu: mu is 1 inside, R/rho on a circle, in (0, 1]",
+          mu_ok)
+
+    # ---- the ceiling (max_obs) ----------------------------------------
+    check("saturate: off at 0, 0.707 max at max, direction kept",
+          smooth_saturate(3.0, 4.0, 0.0) == (3.0, 4.0)
+          and close_(smooth_saturate(4.0, 0.0, 4.0)[0], 4.0 / math.sqrt(2.0))
+          and close_(smooth_saturate(3.0, 4.0, 5.0)[0] * 4.0,
+                     smooth_saturate(3.0, 4.0, 5.0)[1] * 3.0)
+          and math.hypot(*smooth_saturate(3e6, -4e6, 4.0)) < 4.0)
+    avm = ObstacleAvoidance(c2_beta=1.6, max_obs=4.0)
+    avu = ObstacleAvoidance(c2_beta=1.6)
+    rngs = random.Random(9)
+    under = True
+    formula = True
+    peak = 0.0
+    for _ in range(600):
+        p_ = (rngs.uniform(-55, 55), rngs.uniform(-55, 55))
+        v_ = (rngs.uniform(-9, 9), rngs.uniform(-9, 9))
+        args = (p_, v_, [(-30.0, -22.0, 20.0, 31.0), wall_n], fence50,
+                [tri], [e_bar0])
+        fs = avm.GetObstacleForce(*args)
+        fu = avu.GetObstacleForce(*args)
+        mag = math.hypot(fu[0], fu[1])
+        peak = max(peak, mag)
+        under = under and math.hypot(fs[0], fs[1]) < 4.0
+        k_ = math.sqrt(1.0 + mag * mag / 16.0)
+        formula = formula and (close_(fs[0], fu[0] / k_)
+                               and close_(fs[1], fu[1] / k_))
+    check("max_obs: the summed force never reaches it (raw peak %.1f)"
+          % peak, under and peak > 8.0)
+    check("max_obs: it is f / sqrt(1 + |f|^2 / max^2) of the sum", formula)
+    fs = avm.GetObstacleForce((15.05, 0.0), (0.0, 0.0), [wall_n])
+    fu = avu.GetObstacleForce((15.05, 0.0), (0.0, 0.0), [wall_n])
+    check("max_obs: ~identity for a small force",
+          fu[0] < 0.0 and abs(fs[0] - fu[0]) < 1e-6 * abs(fu[0]), (fs, fu))
+
+    # ---- proximity ----------------------------------------------------
+    check("prox: 0 clear of everything",
+          avg.GetObstacleForceProx((0.0, 0.0), (0.0, 0.0), [wall_n],
+                                   fence50)[2] == 0.0)
+    check("prox: the bump at 3 m from a wall",
+          avg.GetObstacleForceProx(p_w, (0.0, 0.0), [wall_n])[2] == w3
+          and close_(w3, 0.41317591116653485), w3)
+    check("prox: 1 inside an obstacle",
+          avg.GetObstacleForceProx((22.0, 0.0), (0.0, 0.0), [wall_n])[2]
+          == 1.0)
+    check("prox: the LARGEST over the frames, the geofence included",
+          avg.GetObstacleForceProx((47.0, 48.0), (0.0, 0.0), [], fence50,
+                                   [], [])[2] == beta_bump(0.2, 0.5)
+          and avg.GetObstacleForceProx(
+              (17.0, 0.0), (0.0, 0.0), [wall_n, (10.0, 15.0, -3.0, 3.0)])[2]
+          == beta_bump(0.2, 0.5)
+          and avg.GetObstacleForceProx(     # ... in either order
+              (17.0, 0.0), (0.0, 0.0), [(10.0, 15.0, -3.0, 3.0), wall_n])[2]
+          == beta_bump(0.2, 0.5))
+    check("prox: not changed by the ceiling or the velocity match",
+          avm.GetObstacleForceProx(p_w, (2.0, 3.0), [wall_n])[2] == w3)
+
+    # ---- close-range damper -------------------------------------------
+    a_pos, b_pos = (0.0, 0.0), (2.0, 0.0)
+    a_vel, b_vel = (1.0, 0.5), (-1.0, 0.5)      # closing at 2 m/s
+    f_a = close_damping(a_pos, a_vel, [(b_pos, b_vel)], 2.0, 3.0)
+    f_b = close_damping(b_pos, b_vel, [(a_pos, a_vel)], 2.0, 3.0)
+    check("damper: c_damp * bump * range rate, away from the neighbour",
+          close_(f_a[0], 2.0 * beta_bump(2.0, 3.0) * -2.0) and f_a[1] == 0.0
+          and f_a[0] < 0.0, f_a)
+    check("damper: equal and opposite on the two drones of a pair",
+          f_a[0] == -f_b[0] and f_a[1] == -f_b[1], (f_a, f_b))
+    check("damper: zero when separating",
+          close_damping(a_pos, b_vel, [(b_pos, a_vel)], 2.0, 3.0)
+          == (0.0, 0.0))
+    check("damper: zero for a pair moving together or sideways",
+          close_damping(a_pos, a_vel, [(b_pos, a_vel)], 2.0, 3.0)
+          == (0.0, 0.0)
+          and close_damping(a_pos, (0.0, 4.0), [(b_pos, (0.0, -4.0))], 2.0,
+                            3.0) == (0.0, 0.0))
+    check("damper: zero at and beyond d_damp",
+          close_damping(a_pos, a_vel, [((3.0, 0.0), b_vel)], 2.0, 3.0)
+          == (0.0, 0.0)
+          and close_damping(a_pos, a_vel, [((0.0, 7.0), (0.0, -9.0))], 2.0,
+                            3.0) == (0.0, 0.0))
+    check("damper: off at c_damp 0 or d_damp 0",
+          close_damping(a_pos, a_vel, [(b_pos, b_vel)], 0.0, 3.0)
+          == (0.0, 0.0)
+          and close_damping(a_pos, a_vel, [(b_pos, b_vel)], 2.0, 0.0)
+          == (0.0, 0.0))
+    check("damper: a coincident neighbour is skipped, not a crash",
+          close_damping(a_pos, a_vel, [(a_pos, b_vel)], 2.0, 3.0)
+          == (0.0, 0.0))
+    rngd = random.Random(13)
+    never = True
+    capped = True
+    for _ in range(500):
+        q_ = (rngd.uniform(-3, 3), rngd.uniform(-3, 3))
+        v1 = (rngd.uniform(-6, 6), rngd.uniform(-6, 6))
+        v2 = (rngd.uniform(-6, 6), rngd.uniform(-6, 6))
+        f = close_damping(a_pos, v1, [(q_, v2)], 2.0, 3.0)
+        d_ = math.hypot(q_[0], q_[1])
+        along = (f[0] * q_[0] + f[1] * q_[1]) / d_
+        cross_ = (f[0] * q_[1] - f[1] * q_[0]) / d_
+        never = never and along <= 0.0 and abs(cross_) < 1e-9
+        nbs = [((rngd.uniform(-3, 3), rngd.uniform(-3, 3)),
+                (rngd.uniform(-9, 9), rngd.uniform(-9, 9)))
+               for _k in range(5)]
+        f = close_damping(a_pos, v1, nbs, 2.0, 3.0, 4.57)
+        capped = capped and math.hypot(f[0], f[1]) < 4.57
+    check("damper: never pulls toward a neighbour, never sideways", never)
+    check("damper: the sum stays under max_damp", capped)
+    # A neighbour coming at the drone from the south pushes it north, at a
+    # wall the stick shield is holding it off.
+    avd = ObstacleAvoidance(d_shield_m=10.0)
+    nb_s = [((18.0, 0.0), (3.0, 0.0))]
+    raw = close_damping((19.5, 0.0), (0.0, 0.0), nb_s, 2.0, 3.0)
+    fr = avd.shield_frames((19.5, 0.0), [wall_n])
+    at_wall = close_damping((19.5, 0.0), (0.0, 0.0), nb_s, 2.0, 3.0, 0.0, fr)
+    fr5 = avd.shield_frames((15.0, 0.0), [wall_n])
+    nb_5 = [((13.5, 0.0), (3.0, 0.0))]
+    part = close_damping((15.0, 0.0), (0.0, 0.0), nb_5, 2.0, 3.0, 0.0, fr5)
+    away = close_damping((19.5, 0.0), (0.0, 0.0), [((19.5, 1.5), (0.0, -3.0))],
+                         2.0, 3.0, 0.0, fr)
+    check("damper: its push INTO a wall is removed by the shield frames",
+          raw[0] > 1.0 and abs(at_wall[0]) < 1e-9
+          and close_(part[0], raw[0] * (1.0 - fr5[0][0])) and 0 < part[0],
+          (raw, at_wall, part))
+    check("damper: its push ALONG a wall is not",
+          away[1] < -1.0 and away[0] == 0.0, away)
+
+    # ---- hollow core ---------------------------------------------------
+    cen0, rest = (0.0, 0.0), (0.0, 0.0)
+    full = 1.5 * (1.0 - sigma1(-0.4))           # c_core at distance 0, so 4 m
+    core = lambda pos, vel=rest, cv=rest, **kw: core_force(  # noqa: E731
+        pos, vel, cen0, cv, 2.0, 4.0, 1.5, **kw)
+    check("core: off at c_core 0 or radius 0 (centre not even read)",
+          core_force((1.0, 0.0), rest, cen0, rest, 2.0, 4.0, 0.0)
+          == (0.0, 0.0)
+          and core_force((1.0, 0.0), rest, None, None, 0.0, 4.0, 1.5)
+          == (0.0, 0.0))
+    f = core((0.0, 3.0))                        # 1 m outside the radius
+    check("core: pushes outward inside the standoff",
+          f[0] == 0.0 and close_(f[1], 1.5 * beta_bump(0.1, 0.4)
+                                 * (1.0 - sigma1(0.1 - 0.4))) and f[1] > 0.5,
+          f)
+    f = core((-0.6, -0.8))                      # inside the radius
+    check("core: the full flat push anywhere inside the radius",
+          close_(f[0], -0.6 * full) and close_(f[1], -0.8 * full)
+          and close_(core((0.0, 2.0))[1], full), f)
+    check("core: exactly zero at radius + standoff and beyond",
+          core((0.0, 6.0)) == (0.0, 0.0) and core((30.0, -40.0)) == (0.0, 0.0)
+          and core((0.0, 5.99))[1] > 0.0)
+    f = core((0.0, 3.0))
+    check("core: fades with obstacle proximity, gone at prox 1",
+          close_(core((0.0, 3.0), prox=0.25)[1], 0.75 * f[1])
+          and core((0.0, 3.0), prox=1.0) == (0.0, 0.0)
+          and close_(core((0.0, 3.0), prox=7.0)[1], 0.0))
+    f = core(cen0, fallback_dir=(3.0, -4.0))
+    check("core: a drone on the centre leaves along its fallback",
+          close_(f[0], 0.6 * full) and close_(f[1], -0.8 * full)
+          and close_(core((5e-5, 0.0), fallback_dir=(0.0, 1.0))[1], full)
+          and core(cen0, fallback_dir=(0.0, 0.0)) == (0.0, 0.0), f)
+    # Velocity match, relative to the core's own velocity.
+    f0 = core((0.0, 3.0), c2_core=1.6)
+    cruise = (5.0, 2.0)
+    check("core: uniform swarm motion is not opposed (relative form)",
+          core((0.0, 3.0), cruise, cruise, c2_core=1.6) == f0
+          and f0 == core((0.0, 3.0)), f0)
+    f = core((0.0, 3.0), cruise, rest, c2_core=1.6)
+    check("core: the static form (core_vel 0) does oppose it",
+          abs(f[1] - f0[1]) > 0.5, (f, f0))
+    wc = beta_bump(0.1, 0.4)
+    f = core((0.0, 3.0), (5.0, 3.0), cruise, c2_core=1.6)   # 1 m/s outward
+    check("core: radial motion relative to the swarm is opposed",
+          close_(f[1] - f0[1], -1.6 * wc * 1.0), (f, f0))
+    f = core((0.0, 3.0), (6.0, 2.0), cruise, c2_core=1.6)   # 1 m/s round it
+    check("core: motion round the ring only by (1 - R/rho)",
+          close_(f[1], f0[1]) and close_(f[0], 1.6 * wc * (2.0 / 3.0 - 1.0)),
+          (f, f0))
+    rngc = random.Random(17)
+    capped = True
+    for _ in range(300):
+        f = core((rngc.uniform(-7, 7), rngc.uniform(-7, 7)),
+                 (rngc.uniform(-9, 9), rngc.uniform(-9, 9)), c2_core=1.6,
+                 max_core=2.0)
+        capped = capped and math.hypot(f[0], f[1]) < 2.0
+    check("core: stays under max_core", capped)
+
+    # ---- core radius filter --------------------------------------------
+    sq10 = [(10.0, 10.0), (10.0, -10.0), (-10.0, -10.0), (-10.0, 10.0)]
+    vels = [(1.0, 0.0), (3.0, 0.0), (1.0, 2.0), (3.0, 2.0)]
+    crf = CoreRadiusFilter(0.5, 2.0)
+    rad, cen_, vm_ = crf.update(sq10, vels, 0.05)
+    check("radius: seeded on the first update, no ramp",
+          close_(rad, 0.5 * math.sqrt(200.0)), rad)
+    check("radius: returns the centroid and the mean velocity",
+          cen_ == (0.0, 0.0) and vm_ == (2.0, 1.0), (cen_, vm_))
+    big = [(2.0 * n_ + 7.0, 2.0 * e_ - 3.0) for n_, e_ in sq10]
+    rad2, cen_, _ = crf.update(big, vels, 0.05)
+    check("radius: then first-order, time constant filter_time_s",
+          close_(rad2, rad + (1.0 - math.exp(-0.025)) * rad)
+          and cen_ == (7.0, -3.0), (rad, rad2))
+    trace = [crf.update(big, vels, 0.05)[0] for _ in range(1200)]
+    check("radius: converges on the new size without overshoot",
+          close_(trace[-1], 2.0 * rad, 1e-6)
+          and all(trace[k] <= trace[k + 1] <= 2.0 * rad + 1e-12
+                  for k in range(len(trace) - 1)), trace[-1])
+    check("radius: dt 0 changes nothing",
+          crf.update(sq10, vels, 0.0)[0] == trace[-1])
+    crf.reset()
+    check("radius: reset() clears it, and the next update seeds again",
+          crf.radius_m == 0.0
+          and close_(crf.update(sq10, None, 0.05)[0], rad)
+          and crf.update(sq10, None, 0.05)[2] == (0.0, 0.0))
+    check("radius: filter time 0 follows at once",
+          close_(CoreRadiusFilter(0.4, 0.0).update(big, vels, 0.05)[0],
+                 0.4 * 2.0 * math.sqrt(200.0))
+          and close_(CoreRadiusFilter(0.5, 0.0).update(sq10, vels, 0.05)[0],
+                     rad))
+    check("radius: the MEAN distance from the centroid, not the largest",
+          CoreRadiusFilter(0.5, 0.0).update(
+              [(3.0, 1.0), (-3.0, 1.0), (0.0, 1.0)], None, 0.05)
+          == (1.0, (0.0, 1.0), (0.0, 0.0)))
+    check("radius: one drone gives 0 (core off)",
+          CoreRadiusFilter().update([(3.0, 4.0)], [(1.0, 1.0)], 0.05)
+          == (0.0, (3.0, 4.0), (1.0, 1.0)))
+    held = crf.radius_m
+    nan_out = crf.update(sq10[:3] + [(float("nan"), 0.0)], vels, 0.05)
+    check("radius: a non-finite input gives no core and cannot poison it",
+          nan_out == (0.0, None, None) and crf.radius_m == held
+          and close_(crf.update(sq10, vels, 0.05)[0], held))
+    check("radius: an empty flock gives no core and resets",
+          crf.update([], [], 0.05) == (0.0, None, None)
+          and crf.radius_m == 0.0)
+
+    # ---- golden numbers from the sim's replica -------------------------
+    # swarm_replica.swarm_terms (vr_swarm_simulation, FORCE_LAW_COMMIT
+    # 3a080e04) on this scene: d_obs 0.5, r0_obs 0.6, c_obs 4.3, c2_beta
+    # 1.6, maxObstacleAccel 4, c_damp 2, d_damp 0.3, maxDampAccel 4.57,
+    # d_shield 1, c_core 1.5, c2_core 1.6, coreStandoffRatio 0.5 at d_ref
+    # 0.8, maxCoreAccel 2, core radius 2 m, scaleFactor 10. The replica is
+    # (east, north); these are (north, east). They pin the port: a change
+    # here is a change of the force law.
+    g_pos = [(17.0, 1.0), (15.5, 2.5), (18.0, 9.0), (10.0, 0.0)]
+    g_vel = [(2.0, 1.0), (3.0, -0.5), (-1.0, -2.0), (0.5, 0.5)]
+    g_square = [(20.0, -5.0), (20.0, 5.0), (30.0, 5.0), (30.0, -5.0)]
+    g_bar_ell = (25.0, 0.0, 0.0, 1.0, 1.5 * math.sqrt(34.0), math.sqrt(34.0))
+    G_OBS_SQUARE = (
+        (-2.611312803851357, 0.0),
+        (-0.28018363969706905, 0.0),
+        (-0.10002611599147859, 0.2000522319829572),
+        (0.0, 0.0),
+    )
+    G_PROX_SQUARE = (0.41317591116653485, 0.03015368960704584,
+                     0.0335689944906547, 0.0)
+    G_DAMP_RAW = (
+        (0.5983403183609318, -0.5983403183609318),
+        (-0.5983403183609318, 0.5983403183609318),
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
+    G_DAMP = (
+        (0.06882269745118241, -0.5883399254857808),
+        (-0.5883399254857808, 0.5883399254857808),
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
+    G_CORE = (
+        (0.5217883437246001, -1.0711883405086802),
+        (0.08483726480698274, -0.14139544134497128),
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
+    g_ell_pos = [(17.0, 1.0), (19.0, 6.0), (25.0, 8.0), (30.0, -9.0)]
+    G_OBS_BAR_ELLIPSE = (
+        (-3.3039226358808187, 0.11536115492068194),
+        (-3.2944497812774, 1.5939720593742461),
+        (0.0, 3.6819960880051057),
+        (1.6685445166868331, -1.865062128697283),
+    )
+    G_PROX_BAR_ELLIPSE = (0.6867353263433416, 0.8759993713183194, 1.0,
+                          0.5983108523802377)
+    G_CORE_ON_AXIS_STATIC = (
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.5091362372412739, 0.6788483163216982),
+    )
+
+    def worst_of(got, want):
+        return max(abs(g_ - w_) for gr, wr in zip(got, want)
+                   for g_, w_ in zip(gr, wr))
+
+    avr = ObstacleAvoidance(d_obs_m=5.0, r0_obs_m=6.0, c_obs=4.3,
+                            d_shield_m=10.0, c2_beta=1.6, max_obs=4.0)
+    obs_p = [avr.GetObstacleForceProx(p_, v_, [], None, [g_square])
+             for p_, v_ in zip(g_pos, g_vel)]
+    obs_r = [avr.GetObstacleForceProx(p_, v_, [(20.0, 30.0, -5.0, 5.0)])
+             for p_, v_ in zip(g_pos, g_vel)]
+    gap = worst_of([o_[:2] for o_ in obs_p], G_OBS_SQUARE)
+    check("golden: obstacle force at a footprint polygon",
+          gap < 1e-9, gap)
+    gap = worst_of([o_[:2] for o_ in obs_r], G_OBS_SQUARE)
+    check("golden: the same footprint as a rectangle", gap < 1e-9, gap)
+    gap = max(abs(o_[2] - w_) for o_, w_ in zip(obs_p, G_PROX_SQUARE))
+    check("golden: obstacle proximity", gap < 1e-12, gap)
+    obs_e = [avr.GetObstacleForceProx(p_, v_, [], None, [], [g_bar_ell])
+             for p_, v_ in zip(g_ell_pos, g_vel)]
+    gap = max(worst_of([o_[:2] for o_ in obs_e], G_OBS_BAR_ELLIPSE),
+              max(abs(o_[2] - w_)
+                  for o_, w_ in zip(obs_e, G_PROX_BAR_ELLIPSE)))
+    check("golden: obstacle force and proximity at an ellipse "
+          "(curved normal, mu, inside)", gap < 1e-9, gap)
+    g_nb = [[(g_pos[j], g_vel[j]) for j in range(4) if j != i]
+            for i in range(4)]
+    gap = worst_of([close_damping(g_pos[i], g_vel[i], g_nb[i], 2.0, 3.0)
+                    for i in range(4)], G_DAMP_RAW)
+    check("golden: damper, raw", gap < 1e-9, gap)
+    gap = worst_of([close_damping(
+        g_pos[i], g_vel[i], g_nb[i], 2.0, 3.0, 4.57,
+        avr.shield_frames(g_pos[i], [], None, [g_square]))
+        for i in range(4)], G_DAMP)
+    check("golden: damper, under its ceiling and the shield frames",
+          gap < 1e-9, gap)
+    g_rad, g_cen, g_vm = CoreRadiusFilter().update(g_pos, g_vel, 0.05)
+    check("golden: the scene's centroid and mean velocity",
+          g_cen == (15.125, 3.125) and g_vm == (1.125, -0.25), (g_cen, g_vm))
+    gap = worst_of([core_force(g_pos[i], g_vel[i], g_cen, g_vm, 2.0,
+                               0.5 * 0.8 * 10.0, 1.5, 1.6, 2.0, obs_p[i][2],
+                               (0.6, 0.8)) for i in range(4)], G_CORE)
+    check("golden: hollow core (relative velocity, prox fade, ceiling)",
+          gap < 1e-9, gap)
+    gap = worst_of([core_force(g_pos[i], g_vel[i], g_pos[3], (0.0, 0.0), 2.0,
+                               4.0, 1.5, 1.6, 2.0, obs_p[i][2], (0.6, 0.8))
+                    for i in range(4)], G_CORE_ON_AXIS_STATIC)
+    check("golden: hollow core, a drone on the axis, static form",
+          gap < 1e-9, gap)
 
     print("\n%s" % ("ALL PASS" if ok[0] else "FAILURES ABOVE"))
     return 0 if ok[0] else 1

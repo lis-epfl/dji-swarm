@@ -47,13 +47,24 @@ setpoint, which is exactly the handover the sim does (VelocityControl's
 `verticalSwarmAuthority` setpoint integrator) and is dimensionally exact here
 because this repo already treats the O-S output as an m/s velocity correction:
 
-    alt_cmd_i += clamp(v_up_i, +-MAX_VERT_MPS) * speed_scale * dt
+    climb      = the stick, limited to the room the wall has (below)
+    alt_ref    = clamp(alt_ref + climb * speed_scale * dt, min_alt, max_alt)
+    alt_cmd_i += (clamp(v_up_i, +-MAX_VERT_MPS) + climb) * speed_scale * dt
     alt_cmd_i  = clamp(alt_cmd_i, max(min_alt, alt_ref - leash),
                                   min(max_alt, alt_ref + leash))
 
 `alt_ref` is the swarm's centroid altitude captured on entry and then moved by
 the climb stick, so the operator keeps authority over the whole wall while no
 single drone can wander more than `leash` from it.
+
+The stick moves the wall as a RIGID BODY: one `climb` for the reference and
+for every setpoint, and only as far as the wall has room. Stick up, the room
+is max_alt minus the HIGHEST setpoint; stick down, it is the LOWEST setpoint
+minus min_alt. So the wall stops when its first drone reaches the limit, with
+its shape intact, and `alt_ref` stops short of the limit by that drone's
+offset. A stick that is added to every setpoint and then clamped away at the
+limit cancels v_up there, and the wall goes flat against the ceiling (or the
+floor); see `SwarmPlane._limit_stick`.
 
 This is the first per-drone vertical control in the repo. With plane mode OFF
 none of it runs: the caller keeps its single shared `target_alt` and its plain
@@ -272,7 +283,11 @@ class SwarmPlane:
                              stick-integrated target_yaw. Read live, so the yaw
                              stick re-aims the wall.
             d_ref:           spacing target in SCALED units (as the 2D path).
-            stick_climb_mps: operator climb command (m/s), moves the whole wall.
+            stick_climb_mps: operator climb command (m/s). Moves the whole
+                             wall as a rigid body (the reference and every
+                             setpoint by the same amount), and only as far as
+                             its highest setpoint has room below max_alt or
+                             its lowest above min_alt.
             dt:              seconds since the previous call.
             speed_scale:     --slow scale, applied to the vertical channel (the
                              caller applies it to the horizontal command).
@@ -310,8 +325,22 @@ class SwarmPlane:
         # wall rather than fighting the leash.
         if self.alt_ref is None:
             self.alt_ref = sum(alts[did] for did in have) / len(have)
-        self.alt_ref = self._bound_alt(
-            self.alt_ref + stick_climb_mps * speed_scale * dt)
+
+        # The setpoint each drone starts this tick from. A drone that joined
+        # late (GPS reacquired) has none yet and starts where it is.
+        start_alt = {}
+        for did in have:
+            alt = self.alt_cmd.get(did)
+            start_alt[did] = alts[did] if alt is None else alt
+
+        # The stick moves the wall as a rigid body: ONE climb rate for the
+        # reference and for every setpoint, limited to the room the wall has
+        # (_limit_stick). The reference's own band clamp stays as a backstop:
+        # no setpoint gets more stick than the reference took (_advance_ref).
+        wall_climb_mps = self._advance_ref(
+            self._limit_stick(stick_climb_mps, speed_scale, dt,
+                              start_alt.values()),
+            speed_scale, dt)
 
         # Plane offset target: the swarm's centroid projected onto the normal.
         # Zero-sum, so the wall cannot drift along its own normal.
@@ -343,10 +372,10 @@ class SwarmPlane:
             v_e = f1 * e1[1] + plane_term * n_hat[1]
 
             v_up = _clamp(f2, -MAX_VERT_MPS, MAX_VERT_MPS)
-            alt = self.alt_cmd.get(did)
-            if alt is None:
-                alt = alts[did]     # joined late (GPS reacquired): start where it is
-            alt += (v_up + stick_climb_mps) * speed_scale * dt
+            # v_up is this drone's own; wall_climb_mps is the same for all and
+            # fits in the wall's room, so what the clamp below takes off at a
+            # limit is a drone's own v_up, not the stick.
+            alt = start_alt[did] + (v_up + wall_climb_mps) * speed_scale * dt
             alt = self._bound_alt(alt, leashed=True)
             self.alt_cmd[did] = alt
 
@@ -383,6 +412,105 @@ class SwarmPlane:
         return out
 
     # ---- helpers ----
+
+    def _limit_stick(self, stick_climb_mps, speed_scale, dt, setpoints):
+        """The climb stick (m/s), limited to the room the wall has this tick.
+
+        The wall moves with the stick as a rigid body, so it may move only as
+        far as its extreme setpoint has room:
+          - stick up:   room = max_alt - the HIGHEST of `setpoints`;
+          - stick down: room = the LOWEST of `setpoints` - min_alt.
+        Returns the stick itself (the same float, so a climb or descent away
+        from the limits is unchanged to the bit) when its step fits in the
+        room, else the rate that uses up exactly the room; 0.0 when there is
+        none. The room is never negative: a setpoint outside the band does
+        not turn the stick round.
+
+        Only the limit the stick points AT is looked at. A drone that sits on
+        the ceiling does not limit a down stick, and the reverse.
+
+        `setpoints` are the setpoints this tick starts from, of the drones
+        this tick commands:
+          - a drone in `exclude` (geofence-breached) is not commanded here and
+            is NOT counted, also on the tick it is first excluded, when its
+            old setpoint is still stored;
+          - a late joiner IS counted, at the reported altitude its setpoint
+            starts from: it gets the same stick as the rest, so it needs the
+            same room. If it joins outside the band, the stick toward that
+            limit is held at 0 for as long as its (clamped) setpoint stays on
+            the limit, as for any other drone there.
+
+        Why (sim commit 518f532e, VelocityControl's height loop): a stick that
+        is added to every setpoint and then clamped away at the ceiling
+        cancels the swarm's own v_up there. Full stick is 2 m/s
+        (joystick_controller.VERT_RATE_MPS) and v_up is capped at
+        MAX_VERT_MPS = 1 m/s, so the sum never goes negative, no drone can
+        move down, and every setpoint ratchets up to the ceiling: the wall
+        goes flat against it.
+
+        Differences from the sim, all deliberate:
+          - The sim drops the stick once the wall's REFERENCE altitude is
+            pinned at the ceiling. The reference is the wall's centre, so the
+            stick then stays on for the last half-wall of climb while the
+            upper drones are already clamped, and the wall is squeezed for
+            that long (measured here, 5 drones: 7.79 m between drones down to
+            4.24 m at the floor, beside the 3 m min-separation failsafe).
+            With the room rule nothing is ever clamped off the stick, so
+            there is no squeeze.
+          - The sim found that gating each drone's OWN stick on its OWN
+            setpoint is worse than no gate: v_up moves the setpoint a tick's
+            worth off the cap, that dip turns the stick back on for that
+            drone, and the others still get the full stick. Here the dip
+            gives room to the WHOLE wall, which moves up by exactly that room
+            and no more. The wall's shape changes only by v_up.
+          - The floor is handled like the ceiling. The sim still goes flat
+            against its MinHeight floor.
+        """
+        step = stick_climb_mps * speed_scale * dt
+        if step > 0.0:
+            room = self.max_alt - max(setpoints)
+            if step <= room:
+                return stick_climb_mps
+            return max(room, 0.0) / (speed_scale * dt)
+        if step < 0.0:
+            room = min(setpoints) - self.min_alt
+            if -step <= room:
+                return stick_climb_mps
+            return -max(room, 0.0) / (speed_scale * dt)
+        return stick_climb_mps      # no step this tick (stick 0, or dt 0)
+
+    def _advance_ref(self, stick_climb_mps, speed_scale, dt):
+        """Move the wall's reference altitude with the (room-limited) climb
+        stick for one tick and return the climb rate (m/s, before
+        `speed_scale`, like the stick) the reference actually took.
+
+        This is the backstop behind _limit_stick. The reference keeps its own
+        band clamp, and no setpoint gets more stick than the reference took:
+          - reference free:   the stick, exactly (the same float);
+          - reference pinned: 0.0, at max_alt with the stick up or at min_alt
+                              with it down;
+          - the tick it arrives: the part of the stick that fitted.
+        With the room rule the reference normally stops short of the band
+        (by its highest / lowest drone's offset), so this bites only when the
+        reference is not inside the wall, for example a reference seeded
+        outside the band.
+        """
+        prev = self.alt_ref
+        want = prev + stick_climb_mps * speed_scale * dt
+        self.alt_ref = self._bound_alt(want)
+        if self.alt_ref == want:
+            return stick_climb_mps
+        # Clamped. Count only movement in the stick's direction and no more
+        # than the stick asked for: a reference found outside the band (it is
+        # seeded from the reported altitudes, unbounded) snaps back into it,
+        # and that snap is not a climb command.
+        step_s = speed_scale * dt
+        if stick_climb_mps == 0.0 or step_s <= 0.0:
+            return 0.0
+        took = (self.alt_ref - prev) / step_s
+        if stick_climb_mps > 0.0:
+            return _clamp(took, 0.0, stick_climb_mps)
+        return _clamp(took, stick_climb_mps, 0.0)
 
     def _bound_alt(self, alt, leashed=False):
         lo, hi = self.min_alt, self.max_alt
@@ -438,7 +566,8 @@ def separation_3d(pos_a, alt_a, pos_b, alt_b):
 if __name__ == "__main__":
     # Self-check (no hardware, any Python): basis, projection round-trip, the
     # restoring term, wall unfolding from a staggered start, leash/band clamps,
-    # the exit ramp, and 3D separation.
+    # the wall flown into the ceiling and the floor (no squeeze, stick reversal,
+    # who is counted in the room), the exit ramp, and 3D separation.
     from olfati_saber import OlfatiSaber
 
     # --- basis: orthonormal at several azimuths, and matches the doc formulas
@@ -535,6 +664,288 @@ if __name__ == "__main__":
         tight.update(olfati, {1: (0.0, 0.0)}, {1: 5.0}, {1: (0.0, 0.0)},
                      0.0, d_ref, 5.0, DT)   # slam the climb stick
     assert tight.alt_cmd[1] <= 6.0 + 1e-9, tight.alt_cmd
+
+    # --- the wall at the altitude limits (sim commit 518f532e; here the wall
+    # moves with the stick as a rigid body, see SwarmPlane._limit_stick)
+    # Same kinematic harness as above: horizontal follows the command, altitude
+    # tracks the setpoint at once.
+    def fly(wall, w_pos, w_alt, stick, ticks, scale=1.0, on_tick=None):
+        for _ in range(ticks):
+            before_cmd = dict(wall.alt_cmd)
+            before_ref = wall.alt_ref
+            res = wall.update(olfati, w_pos, w_alt,
+                              {d: (0.0, 0.0) for d in w_pos},
+                              0.0, d_ref, stick, DT, speed_scale=scale)
+            for did, (v_n, v_e, alt_c, _v_up) in res.items():
+                nn, ee = w_pos[did]
+                w_pos[did] = (nn + v_n * DT, ee + v_e * DT)
+                w_alt[did] = alt_c
+            if on_tick is not None:
+                on_tick(before_cmd, before_ref, res)
+
+    def settled_wall(start_alt, min_alt, max_alt, n=3):
+        wall = SwarmPlane(min_alt=min_alt, max_alt=max_alt)
+        w_pos = {i + 1: (0.0, 8.0 * (i - 1)) for i in range(n)}
+        wall.enter(w_pos, {d: start_alt for d in w_pos}, 0.0, D_REF_M)
+        w_alt = dict(wall.alt_cmd)
+        fly(wall, w_pos, w_alt, 0.0, 4000)
+        return wall, w_pos, w_alt
+
+    def min_sep(w_pos, w_alt):
+        dids = sorted(w_pos)
+        return min(separation_3d(w_pos[i], w_alt[i], w_pos[j], w_alt[j])
+                   for k, i in enumerate(dids) for j in dids[k + 1:])
+
+    FULL_STICK_MPS = 2.0     # joystick_controller.VERT_RATE_MPS at full stick
+    HOLD_TICKS = 1200        # 60 s, the sim's bench arm
+    # The 5-drone wall still creeps by about a centimetre after its 200 s of
+    # settling; anything the stick did to the wall would be far above this.
+    NO_SQUEEZE_M = 0.05
+
+    # Full stick held for 60 s into the ceiling, and into the floor, with 3
+    # and with 5 drones. The wall must arrive on the limit and keep its shape
+    # all the way: no squeeze, not even on the way. (Raw stick in every
+    # setpoint: spread 0.00 m in all four. Stick dropped when the REFERENCE
+    # is pinned: the 5-drone wall's closest pair goes from 7.79 m to 6.47 m at
+    # the ceiling and to 4.24 m at the floor on the way.)
+    for n in (3, 5):
+        for name, start_alt, lo, hi, stick in (
+                ("ceiling 20 m", 10.0, 1.0, 20.0, FULL_STICK_MPS),
+                ("floor 1 m", 12.0, 1.0, 30.0, -FULL_STICK_MPS)):
+            wall, w_pos, w_alt = settled_wall(start_alt, lo, hi, n)
+            spread_free = alt_spread(w_alt.values())
+            sep_free = min_sep(w_pos, w_alt)
+            assert spread_free > 4.0, w_alt
+            worst = [spread_free, sep_free]
+
+            def watch(_cmd, _ref, _res, w_pos=w_pos, w_alt=w_alt, worst=worst):
+                worst[0] = min(worst[0], alt_spread(w_alt.values()))
+                worst[1] = min(worst[1], min_sep(w_pos, w_alt))
+            fly(wall, w_pos, w_alt, stick, HOLD_TICKS, on_tick=watch)
+
+            # Arrived: the extreme setpoint is on the limit, and the reference
+            # stopped short of it by that drone's offset.
+            if stick > 0.0:
+                assert abs(max(w_alt.values()) - hi) < 1e-9, w_alt
+                assert wall.alt_ref < hi - 1.0, wall.alt_ref
+            else:
+                assert abs(min(w_alt.values()) - lo) < 1e-9, w_alt
+                assert wall.alt_ref > lo + 1.0, wall.alt_ref
+            assert worst[0] > spread_free - NO_SQUEEZE_M, (worst, spread_free)
+            assert worst[1] > sep_free - NO_SQUEEZE_M, (worst, sep_free)
+            print("  %d drones, %s, %+.0f m/s for 60 s: spread %.2f m free, "
+                  "lowest %.2f m; closest pair %.2f m free, lowest %.2f m"
+                  % (n, name, stick, spread_free, worst[0], sep_free,
+                     worst[1]))
+
+            # Reversal off the limit: the wall moves on the FIRST tick, by the
+            # full stick, drone on the limit included. Nothing wound up.
+            moved = []
+
+            def reversed_ok(before_cmd, before_ref, res, stick=-stick,
+                            wall=wall, moved=moved):
+                assert wall.alt_ref == before_ref + stick * 1.0 * DT
+                for did, (_n, _e, alt_c, v_up) in res.items():
+                    want = before_cmd[did] + (v_up + stick) * 1.0 * DT
+                    assert alt_c == want, (did, alt_c, want)
+                    moved.append(did)
+            fly(wall, w_pos, w_alt, -stick, 1, on_tick=reversed_ok)
+            assert len(moved) == n, moved
+
+    # The exit ramp from a wall that sits on a limit is what it always was:
+    # onto the mean, at MAX_VERT_MPS, and the stick does nothing to it.
+    fly(wall, w_pos, w_alt, -FULL_STICK_MPS, 200)       # back onto the floor
+    assert abs(min(w_alt.values()) - 1.0) < 1e-9, w_alt
+    wall.exit_ramp()
+    mean_alt = sum(wall.alt_cmd.values()) / len(wall.alt_cmd)
+    assert wall.ramping and wall.alt_ref == mean_alt
+    ramp_ticks = [0]
+
+    def ramp_ok(before_cmd, _ref, res):
+        for did, (v_n, v_e, alt_c, _v) in res.items():
+            assert v_n == 0.0 and v_e == 0.0
+            assert abs(alt_c - before_cmd[did]) <= MAX_VERT_MPS * DT + 1e-9
+            assert abs(alt_c - mean_alt) <= abs(before_cmd[did] - mean_alt)
+        ramp_ticks[0] += 1
+    while wall.ramping and ramp_ticks[0] < 2000:
+        fly(wall, w_pos, w_alt, FULL_STICK_MPS, 1, on_tick=ramp_ok)
+    assert not wall.ramping and ramp_ticks[0] > 20, ramp_ticks
+    assert all(a == mean_alt for a in wall.alt_cmd.values()), wall.alt_cmd
+
+    # A wall the lattice has to re-form UNDER the ceiling, with the stick still
+    # held: squeezed to 30 % against the cap, it must open again. The stick
+    # must not hold the drones on the cap (that is the flat wall).
+    wall, w_pos, w_alt = settled_wall(10.0, 1.0, 20.0)
+    spread_free = alt_spread(w_alt.values())
+    top = max(w_alt.values())
+    for did in w_alt:
+        w_alt[did] = 20.0 - 0.3 * (top - w_alt[did])
+        wall.alt_cmd[did] = w_alt[did]
+    spread_squeezed = alt_spread(w_alt.values())
+    assert spread_squeezed < 0.31 * spread_free
+    fly(wall, w_pos, w_alt, FULL_STICK_MPS, HOLD_TICKS)
+    spread_open = alt_spread(w_alt.values())
+    assert abs(max(w_alt.values()) - 20.0) < 1e-9, w_alt
+    assert spread_open > 0.9 * spread_free, (spread_open, spread_free)
+    print("  wall squeezed to %.2f m under the ceiling, stick held up 60 s: "
+          "opens to %.2f m (free %.2f m)"
+          % (spread_squeezed, spread_open, spread_free))
+
+    # Who is counted in the room. One tick each, on a wall whose setpoints are
+    # set by hand: drone 3 sits on the 20 m ceiling.
+
+    def staged(cmds, who=pos):
+        wall = SwarmPlane(min_alt=1.0, max_alt=20.0)
+        wall.enter(who, {d: 10.0 for d in who}, 0.0, D_REF_M)
+        wall.alt_cmd = dict(cmds)
+        assert wall.alt_ref == 10.0
+        return wall
+
+    def one_tick(wall, where, cmds, stick, **kw):
+        return wall.update(olfati, where, cmds, {d: (0.0, 0.0) for d in where},
+                           0.0, d_ref, stick, DT, **kw)
+
+    cmds = {1: 10.0, 2: 12.0, 3: 20.0}
+    # Stick up: no room, so the stick moves nobody, and v_up still acts.
+    wall = staged(cmds)
+    res = one_tick(wall, pos, cmds, FULL_STICK_MPS)
+    assert wall.alt_ref == 10.0
+    for did in cmds:
+        want = min(20.0, cmds[did] + (res[did][3] + 0.0) * 1.0 * DT)
+        assert res[did][2] == want, (did, res[did], want)
+    assert any(res[did][3] != 0.0 for did in cmds), res       # lattice alive
+    # Stick down: the drone on the CEILING does not limit it.
+    wall = staged(cmds)
+    res = one_tick(wall, pos, cmds, -FULL_STICK_MPS)
+    assert wall.alt_ref == 10.0 - FULL_STICK_MPS * DT
+    for did in cmds:
+        want = cmds[did] + (res[did][3] - FULL_STICK_MPS) * 1.0 * DT
+        assert res[did][2] == want, (did, res[did], want)
+    # Drone 3 excluded (geofence): it is not commanded and NOT counted, on the
+    # very tick its old setpoint is still stored. The others get the stick.
+    wall = staged(cmds)
+    res = one_tick(wall, pos, cmds, FULL_STICK_MPS, exclude=(3,))
+    assert set(res) == {1, 2} and wall.alt_ref == 10.0 + FULL_STICK_MPS * DT
+    for did in (1, 2):
+        want = cmds[did] + (res[did][3] + FULL_STICK_MPS) * 1.0 * DT
+        assert res[did][2] == want, (did, res[did], want)
+    # A late joiner (drone 9, no setpoint yet) IS counted, at the altitude it
+    # reports: 0.02 m under the ceiling leaves 0.02 m of the 0.10 m step for
+    # everybody.
+    two = {1: pos[1], 2: pos[2]}
+    with_9 = {1: pos[1], 2: pos[2], 9: (0.0, 16.0)}
+    wall = staged({1: 10.0, 2: 12.0}, who=two)
+    alts_9 = {1: 10.0, 2: 12.0, 9: 19.98}
+    res = one_tick(wall, with_9, alts_9, FULL_STICK_MPS)
+    assert abs(wall.alt_ref - 10.02) < 1e-9, wall.alt_ref
+    for did in alts_9:
+        want = min(20.0, alts_9[did] + res[did][3] * DT + 0.02)
+        assert abs(res[did][2] - want) < 1e-9, (did, res[did], want)
+    # It joins ABOVE the band: no room at all, and its setpoint starts on the
+    # ceiling. Stick down is free.
+    alts_9 = {1: 10.0, 2: 12.0, 9: 23.0}
+    wall = staged({1: 10.0, 2: 12.0}, who=two)
+    res = one_tick(wall, with_9, alts_9, FULL_STICK_MPS)
+    assert wall.alt_ref == 10.0 and res[9][2] == 20.0, (wall.alt_ref, res[9])
+    for did in (1, 2):
+        want = alts_9[did] + (res[did][3] + 0.0) * 1.0 * DT
+        assert res[did][2] == want, (did, res[did], want)
+    wall = staged({1: 10.0, 2: 12.0}, who=two)
+    res = one_tick(wall, with_9, alts_9, -FULL_STICK_MPS)
+    assert wall.alt_ref == 10.0 - FULL_STICK_MPS * DT
+    # It joins far BELOW the wall: an up stick has all its room.
+    alts_9 = {1: 10.0, 2: 12.0, 9: 3.0}
+    wall = staged({1: 10.0, 2: 12.0}, who=two)
+    res = one_tick(wall, with_9, alts_9, FULL_STICK_MPS)
+    assert wall.alt_ref == 10.0 + FULL_STICK_MPS * DT
+    for did in alts_9:
+        want = alts_9[did] + (res[did][3] + FULL_STICK_MPS) * 1.0 * DT
+        assert res[did][2] == want, (did, res[did], want)
+
+    # Away from the limits nothing changed, to the bit: every setpoint is the
+    # old expression `prev + (v_up + stick) * speed_scale * dt`, and the
+    # reference is `prev + stick * speed_scale * dt`.
+    wall, w_pos, w_alt = settled_wall(15.0, 1.0, 30.0)
+    checked = [0]
+    for stick, scale, ticks in ((FULL_STICK_MPS, 1.0, 40), (-1.3, 1.0, 60),
+                                (0.7, 0.3, 50), (-FULL_STICK_MPS, 0.3, 50),
+                                (0.0, 1.0, 20)):
+        def same_as_before(before_cmd, before_ref, res,
+                           stick=stick, scale=scale):
+            assert wall.alt_ref == before_ref + stick * scale * DT
+            for did, (_n, _e, alt_c, v_up) in res.items():
+                want = before_cmd[did] + (v_up + stick) * scale * DT
+                assert alt_c == want, (did, alt_c, want)
+                assert 1.0 < alt_c < 30.0                       # no band clamp
+                assert abs(alt_c - wall.alt_ref) < wall.leash_m  # nor the leash
+                checked[0] += 1
+        fly(wall, w_pos, w_alt, stick, ticks, scale=scale,
+            on_tick=same_as_before)
+    assert checked[0] == 3 * 220, checked[0]
+
+    # The room rule on its own, in stick units (m/s before --slow).
+    edge = SwarmPlane(min_alt=1.0, max_alt=20.0)
+    lim = edge._limit_stick
+    assert lim(FULL_STICK_MPS, 1.0, DT, [10.0, 19.5]) == FULL_STICK_MPS
+    assert abs(lim(FULL_STICK_MPS, 1.0, DT, [10.0, 19.97]) - 0.6) < 1e-9
+    assert lim(FULL_STICK_MPS, 1.0, DT, [10.0, 20.0]) == 0.0
+    assert lim(FULL_STICK_MPS, 1.0, DT, [10.0, 23.0]) == 0.0   # never negative
+    assert lim(-FULL_STICK_MPS, 1.0, DT, [10.0, 20.0]) == -FULL_STICK_MPS
+    assert abs(lim(-FULL_STICK_MPS, 1.0, DT, [1.04, 20.0]) + 0.8) < 1e-9
+    assert lim(-FULL_STICK_MPS, 1.0, DT, [1.0, 12.0]) == 0.0
+    assert lim(-FULL_STICK_MPS, 1.0, DT, [0.2, 12.0]) == 0.0
+    assert lim(FULL_STICK_MPS, 1.0, DT, [1.0, 12.0]) == FULL_STICK_MPS
+    assert lim(0.0, 1.0, DT, [20.0]) == 0.0
+    assert lim(FULL_STICK_MPS, 1.0, 0.0, [20.0]) == FULL_STICK_MPS   # dt = 0
+    # With room to spare the stick comes back as the SAME float, not as one
+    # worked back from the step: step / (scale * dt) is not always the stick,
+    # and the last bit matters for "unchanged away from the limits".
+    probes = [(0.01 * k + 0.003, sc) for k in range(1, 200)
+              for sc in (1.0, 0.3, 0.77)]
+    assert any((x * sc * DT) / (sc * DT) != x for x, sc in probes)
+    for x, sc in probes:
+        assert lim(x, sc, DT, [10.0]) == x, (x, sc)
+        assert lim(-x, sc, DT, [10.0]) == -x, (x, sc)
+    # At --slow 0.5 the 0.03 m of room is 1.2 of the 2 m/s stick, and a
+    # setpoint given that rate moves the same 0.03 m.
+    took = lim(FULL_STICK_MPS, 0.5, DT, [19.97])
+    assert abs(took - 1.2) < 1e-9 and abs(took * 0.5 * DT - 0.03) < 1e-12
+
+    # The backstop: the reference keeps its own band clamp, and no setpoint
+    # gets more stick than the reference took. Partial on the tick the
+    # reference arrives, then 0, and the full stick again the moment it points
+    # away from the limit.
+    edge.alt_ref = 19.97
+    took = edge._advance_ref(FULL_STICK_MPS, 1.0, DT)
+    assert edge.alt_ref == 20.0 and abs(took - 0.6) < 1e-9, took
+    assert edge._advance_ref(FULL_STICK_MPS, 1.0, DT) == 0.0
+    assert edge._advance_ref(0.0, 1.0, DT) == 0.0
+    assert edge._advance_ref(-FULL_STICK_MPS, 1.0, DT) == -FULL_STICK_MPS
+    assert edge.alt_ref == 20.0 - FULL_STICK_MPS * DT
+    edge.alt_ref = 1.04
+    took = edge._advance_ref(-FULL_STICK_MPS, 1.0, DT)
+    assert edge.alt_ref == 1.0 and abs(took + 0.8) < 1e-9, took
+    assert edge._advance_ref(-FULL_STICK_MPS, 1.0, DT) == 0.0
+    assert edge._advance_ref(FULL_STICK_MPS, 1.0, DT) == FULL_STICK_MPS
+    # A reference seeded outside the band snaps into it; the snap is not stick.
+    for stick, want in ((0.0, 0.0), (FULL_STICK_MPS, 0.0),
+                        (-FULL_STICK_MPS, -FULL_STICK_MPS)):
+        edge.alt_ref = 35.0
+        assert edge._advance_ref(stick, 1.0, DT) == want, (stick, want)
+        assert edge.alt_ref == 20.0
+    edge.alt_ref = 19.0
+    assert edge._advance_ref(FULL_STICK_MPS, 1.0, 0.0) == FULL_STICK_MPS
+    assert edge.alt_ref == 19.0                 # dt = 0: nothing moves
+    # In update(): the wall has 6 m of room, but its reference is pinned on
+    # the ceiling (it is not inside the wall), so the stick moves nobody.
+    cmds = {1: 10.0, 2: 12.0, 3: 14.0}
+    wall = staged(cmds)
+    wall.alt_ref = 20.0
+    res = one_tick(wall, pos, cmds, FULL_STICK_MPS)
+    assert wall.alt_ref == 20.0
+    for did in cmds:
+        want = cmds[did] + (res[did][3] + 0.0) * 1.0 * DT
+        assert res[did][2] == want, (did, res[did], want)
 
     # --- exit ramp: rate-limited convergence onto the mean, then done
     plane.exit_ramp()

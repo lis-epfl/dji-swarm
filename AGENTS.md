@@ -6,7 +6,7 @@ This file provides guidance to AI coding agents when working with code in this r
 tick or update the matching item in the same change that completes or advances it.
 
 **Pre-flight bench:** after any change that can affect flight, run `python preflight_bench.py`
-from `AOS server/` (about 2 min; no hardware, admin or network) and do not call the change
+from `AOS server/` (about 3.5 min; no hardware, admin or network) and do not call the change
 done until it prints `BENCH PASSED`; quote its summary line. "Can affect flight" means the
 control loop, flocking, obstacles/geofence, heading modes, the vertical plane, the failsafes,
 shapes, the command or telemetry path, the GUI's command path, the launchers or
@@ -120,6 +120,39 @@ no video.
     (`avoidance_ellipse`, `ellipse_frame`, `ell_force`; see the
     [ellipse gotcha](#critical-gotchas)). Pure Python, no `ds_wrapper`
     import, testable standalone.
+    Since 2026-11-26 it also holds three terms ported from the sim (see the
+    [sim-ported terms gotcha](#critical-gotchas)): the obstacle force's own damping and
+    ceiling (`c2_beta`, `max_obs`, `GetObstacleForceProx`; its gate is now the sim's
+    unsquared `beta_bump`), the close-range damper (`close_damping`) and the hollow swarm
+    core (`core_force`, `CoreRadiusFilter`). They agree with the sim's replica to 2e-14.
+  - `swarm_law.py` — the composed horizontal law: `FlockLaw.begin_tick()` once per tick, then
+    `FlockLaw.command()` per drone, sum that drone's command.
+    - **The sum:** the shielded stick (or the slide), cohesion (or the wall's correction),
+      the obstacle/geofence force, the close-range damper and the hollow core; then the
+      `MAX_CMD_MPS` clamp and `--slow`. It was inline in `swarm_flocking.run()` until
+      2026-11-26; with every new term off it gives that sum exactly (the self-check
+      asserts `==`).
+    - **Why it is its own module:** the closed-loop replica (`bench/law_replica.py`) flies
+      the same code against a fleet model with the measured delays, and that is how the
+      defaults at its top were chosen. Change a default there and change the launcher's
+      literal and `flocking.config.psd1` with it.
+    - Read the [sim-ported terms gotcha](#critical-gotchas) before changing a gain.
+    - Pure Python, no `ds_wrapper` import; `python swarm_law.py` self-checks.
+  - `swarm_slide.py` — **slide round buildings** (the sim's S7, with S10's ellipse rules):
+    `aimed_at()` once per tick, `slide_command()` per drone.
+    - The part of the stick the obstacle shield removes is turned along the obstacle on
+      head-on approaches, so a drone flown square at a compact building flows round it.
+    - **Which way round, in this order:** halves of the formation when the swarm flies
+      squarely at it; the centroid's side when the building hides the centroid from the
+      drone; else the way the stick already leans.
+    - **Only obstacles avoided as ellipses slide.** Rectangles, footprints and the geofence
+      keep the plain shield: the sim's S8 study lost 7× more drones sliding along flat
+      faces, and the fence is a boundary, not something to go round.
+    - Ellipses are handled first and walls and the fence after, so the sideways slide is
+      itself shielded from a wall beside it. With no ellipse in range the result is the
+      plain shield's, bit for bit.
+    - It matches the sim's replica to 5e-15 m/s on 11,000 scenes (18 golden outputs are
+      pinned in its self-check). Pure Python; `python swarm_slide.py` self-checks.
   - `heading_convexhull.py` — GLOBAL_CONVEXHULL heading control (port of the Unity VR sim's
     `AttitudeAlgorithm.cs`), used by `swarm_flocking.py`: drones on the swarm's convex hull
     face outward along their vertex bisector (point-inwards flips it), interior drones hold
@@ -128,6 +161,16 @@ no video.
     settings owned by the GUI** (Heading selector in `swarm_gui.py`'s controls bar →
     `/command` POST → UDP :5098 → `command_listener` → `meta["heading_mode"]`); the
     `--heading`/`--point-inwards` CLI flags only seed them. Pure Python, no `ds_wrapper` import.
+    Two additions from the sim (2026-11-26). The **look-direction gap fill**
+    (`update(..., look_deg=...)`, read-out `look_gap`): the two hull drones whose targets
+    bracket the look direction turn toward it by `clamp(gap − 20°, 0, --look-gap-shift)`,
+    so a swarm split round a building keeps a camera on where it flies. The look direction
+    is `cmd_frame_yaw`, the frame the yaw stick rotates in this mode; the fill is off with
+    the gimbal at or below −60°. And **a lone drone gets the yaw stick**
+    (`swarm_flocking.py`, `LONE_HULL_AFTER_S`): one drone has no hull, so after 1 s alone in
+    the flock it servos its nose onto `cmd_frame_yaw` (`meta["hull_lone"]`, EVENT
+    `HULL_LONE`). The sim snaps the pilot's frame to the drone instead; here that would
+    turn the direction a held stick is flying.
   - `swarm_plane.py` — VERTICAL-PLANE ("wall") swarming, port of the Unity sim's
     `SwarmPlaneController.cs`: a GUI toggle (`--plane-mode` / `PlaneMode` seeds it) that
     swaps the plane the cohesion law is constrained to, from horizontal to a **vertical
@@ -148,6 +191,10 @@ no video.
     bounded rate instead of stepping back to the shared scalar. Pure Python, no
     `ds_wrapper` import; `python swarm_plane.py` runs a self-check that flies a
     kinematic 3-drone swarm into a wall. See the [vertical-plane gotchas](#critical-gotchas).
+    At the altitude limits the wall moves with the climb stick only as far as its top (or
+    bottom) drone has room (`_limit_stick`), so a stick held at `MaxAlt` no longer flattens
+    the wall against the ceiling (spread 9.16 m → 0.00 m before). The sim fixed the
+    ceiling only.
   - `heading_demostitch.py` — DEMOSTITCH heading control, the third Heading-selector mode
     (between manual and convexhull), used by `swarm_flocking.py`: the laterally-middle drone
     (positions projected perpendicular to the stick-steered global yaw) points exactly at the
@@ -806,6 +853,10 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   only scaled the stick feed-forward, so "slow" flights still yawed at the full clamp; keep
   the scale threaded through if you add a caller. If you
   revert the app to `ANGLE`, also send absolute heading again and drop the heading-hold helper.
+  The yaw stick is shaped by `joystick_controller.yaw_stick_rate`: `YAW_RATE_DEG_S` (40,
+  equal to the clamp) at full stick with `YAW_STICK_EXPO` 0.5, so half stick turns at 31 %
+  of the rate (sim: `bodyYawRate`/`bodyYawExpo`). Both controllers and every heading mode
+  use it; in convexhull mode it turns the command frame.
 - **Gimbal needs VS enabled.** The app only sends gimbal commands inside the 20 Hz VS
   timer (`startVsSendLoop`). Gimbal moves do nothing unless VS is ENABLED.
 - **The app's Disable VS button is a PC lockout latch.** Pressing it on the RC drops every
@@ -939,8 +990,13 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
 - **Fresh telemetry is only ~5 Hz per drone** even though the fetch loop runs at 20 Hz —
   ~60% of fetches return a byte-identical repeat of the previous sample (measured across
   2026-07 flight logs). Per-field fresh rates: GPS lat/lon ~5 Hz, heading/attitude ~4–5 Hz,
-  gimbal ~5–6 Hz, and velocity `vx/vy/vz` only ~1–2 Hz — near-useless for control; derive
-  velocity from GPS positions instead (as `response_monitor.py` does). Root cause is
+  gimbal ~5–6 Hz. Velocity `vx/vy` is fresh at the same 5 Hz, in the same bundle as the
+  position: the "1–2 Hz" once measured was a hover artefact, because the field is truncated
+  toward zero to 0.1 m/s and a hovering drone repeats 0.0 (so it cannot show a closing
+  speed under ~0.2 m/s). A velocity command shows in telemetry about 0.56 s after the
+  control tick, then lags 0.25 s more (15 flights, 2026-07/08). To derive velocity from GPS
+  fixes, divide by the 0.2 s sample period, never by the arrival interval, which jitters
+  (+19 % bias; `response_monitor.py` still does, see TODO.md). Root cause of the 5 Hz is
   app-side: `DroneSwarmStreamData.getTelemetryData()` runs once per video frame but fires
   *async* `KeyManager.getValue()` reads and immediately publishes the previous cached
   values, so freshness is capped by the DJI SDK key-update rate, not the sampling loop
@@ -982,7 +1038,7 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   - **Neighbour shield** (`--neighbour-gap` 4 m, `--neighbour-decel` 1.5 m/s²): the part closing
     on a neighbour is capped at that neighbour's speed along the line plus
     `sqrt(2·decel·(d − gap))` (`olfati_saber.neighbour_shield`). The neighbour's speed is its
-    **last sent command**, not telemetry `vx/vy` (fresh at ~1–2 Hz). Off on a vertical-plane
+    **last sent command**, not telemetry `vx/vy` (which shows a command about 0.8 s late). Off on a vertical-plane
     wall, where stacked drones are horizontally ~0 m apart by design.
 
   A pair held this way settles ~0.3 m inside the gap, so **keep `NeighbourGap` above
@@ -1007,13 +1063,50 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   - The **Start gate** tests the avoided shape: a drone inside an ellipse but outside the
     footprint is refused (arming would fire the full ejection). Both bbox prefilters widen by
     the excess.
-  - A drone **dead on the axis** still has no side to slide to (the sim breaks that tie with its
-    "slide round buildings" rules, not ported); GPS noise breaks it in practice, the bench's
-    exactly symmetric formation does not, hence its compact building sits 2 m off-centre.
+  - A drone **dead on the axis** gets no sideways stick from the ellipse alone. The slide
+    (`swarm_slide.py`, ported 2026-11-26) gives it one. The bench's compact building sits 2 m
+    off-centre for the ellipse pass; for the slide pass the formation moves onto its axis. In
+    simulation that drone gets past without the slide too (cohesion and the obstacle force
+    move it off the axis in seconds), so the bench proves the slide on the logged stick.
   - The GUI draws each ellipse **dashed** round its footprint (`/shapes` `ellipses`, computed by
     the same `olfati_saber` code with the running controller's settings), so the map shows
     what is avoided. Fits are cached; `warm_ellipse_cache` fits them when shapes load, off the
     control loop (~0.24 s for EPFL's 55).
+- **The terms ported from the sim feed a measured velocity back, and the fleet's delay caps
+  their gains.** `swarm_law.py` adds four things to each drone's command, all ported
+  2026-11-26 and not yet flown: damping in the obstacle force (`--c2-beta` 0.5), a
+  close-range damper (`--c-damp` 0.4 within `--d-damp` 8 m), a hollow swarm core
+  (`--c-core`, off) and the slide round ellipse obstacles (`--slide-head-on` 0.8). Each is
+  off at 0.
+  - **Never copy the sim's gains.** The sim reads velocity with no delay. Here a command
+    shows in telemetry ~0.56 s after the tick, then lags 0.25 s. A drone damping its own
+    velocity goes unstable at a gain of ~1.4, and a pair damping each other at ~0.7; the
+    sim flies 1.6 and 2.0. The script refuses `--c2-beta` > 1 and `--c-damp` > 0.5.
+  - **They read telemetry `vx/vy`, never the last sent command** (`cmd_k = u − g·cmd_(k−1)`
+    diverges for g ≥ 1). The field is truncated to 0.1 m/s, so they are blind to a closing
+    speed under ~0.2 m/s, which is the speed of the squeeze at a wall.
+  - **Units:** every term is added to the velocity command as m/s. The sim adds the same
+    numbers as accelerations behind a 0.75 s velocity loop.
+  - **On a vertical-plane wall** the damper, the core, the slide and the neighbour shield
+    are off (stacked drones are horizontally ~0 m apart). The obstacle force and the plain
+    shield stay on.
+  - **The damper** only opposes closing, equally on both drones, and is projected out of
+    obstacles like the stick. At the sim's 3 m range it does nothing here, because
+    min-separation stops the swarm first.
+  - **The core** puts every drone on the hull (10 drones: 8.5 → 10), but drones on one ring
+    stand 14 % closer than in the lattice, hence off by default. It needs 3 flock members,
+    fades beside obstacles (inside `d_shield`; the sim fades inside `d_obs`) and re-seeds
+    its radius on Start.
+  - **The slide needs the damper.** In the replica it brought pairs to 1.0 m at a building
+    by itself, and to 1.8 m with the damper (2.4 m with no slide).
+  - **`--max-obs` is not a clip:** `f/√(1+f²/max²)` lowers the push everywhere (6.2 → 4.3
+    m/s at a setting of 6), hence 0.
+  - **Flock members** for the centroid, the core and the slide's aim are the placed drones
+    that are not fenced out. The damper and the neighbour shield also see fenced-out ones.
+  - **The replica's verdict on the loop as a whole** (`bench/law_replica.py`): open sky is
+    stable at 3× the loop gain, but a row held at a wall has a gain margin of only ~1.5
+    with 6 drones and under 1.25 with 10. Read TODO.md ("Tune obstacle avoidance") before
+    flying 10 drones at buildings.
 - **Vertical-plane mode owns the altitude channel, and altitude frames are per-aircraft.**
   With the wall up, each drone gets its OWN `VS:` throttle value instead of the shared
   `target_alt`; everywhere else in the repo altitude is one shared scalar. Two consequences
@@ -1250,7 +1343,7 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
 | Launcher | Starts | Params → script flags |
 | --- | --- | --- |
 | `.\dji-joystick.ps1` | `joystick_controller.py` + `readController.py` | `-Slow`→`--slow`, `-PrintArgs` (see below) |
-| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-DShield`→`--d-shield` / `-NeighbourGap`→`--neighbour-gap` / `-NeighbourDecel`→`--neighbour-decel` (the [stick shields](#critical-gotchas): obstacle/geofence range [m], neighbour gap [m] and braking budget [m/s²], 0 m = that shield off; config keys `DShield`/`NeighbourGap`/`NeighbourDecel`), `-EllipseMaxExcess`→`--ellipse-max-excess` / `-EllipseCap`→`--ellipse-cap` (compact obstacles avoided as [ellipses](#critical-gotchas): the farthest one may stand past its footprint [m, 0 = footprints only] and its max aspect [1–2]; config keys `EllipseMaxExcess`/`EllipseCap`), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-PrintArgs` (print the pane command lines, after the config merge and validation, as one `PRINTARGS_JSON:` line and open nothing; the bench reads it), `-Config`→alternate config path |
+| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-DShield`→`--d-shield` / `-NeighbourGap`→`--neighbour-gap` / `-NeighbourDecel`→`--neighbour-decel` (the [stick shields](#critical-gotchas): obstacle/geofence range [m], neighbour gap [m] and braking budget [m/s²], 0 m = that shield off; config keys `DShield`/`NeighbourGap`/`NeighbourDecel`), `-EllipseMaxExcess`→`--ellipse-max-excess` / `-EllipseCap`→`--ellipse-cap` (compact obstacles avoided as [ellipses](#critical-gotchas): the farthest one may stand past its footprint [m, 0 = footprints only] and its max aspect [1–2]; config keys `EllipseMaxExcess`/`EllipseCap`), `-C2Beta`→`--c2-beta` / `-MaxObs`→`--max-obs` / `-CDamp`→`--c-damp` / `-DDamp`→`--d-damp` / `-CCore`→`--c-core` / `-SlideHeadOn`→`--slide-head-on` / `-LookGapShift`→`--look-gap-shift` (the [terms ported from the sim](#critical-gotchas): obstacle damping [0–1] and force ceiling [m/s], the close-range damper's gain [0–0.5] and range [m], the hollow core's gain, the slide's head-on fraction [0–1.5] and the hull heading's gap fill [deg]; each is off at 0; config keys of the same names), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-PrintArgs` (print the pane command lines, after the config merge and validation, as one `PRINTARGS_JSON:` line and open nothing; the bench reads it), `-Config`→alternate config path |
 | `.\dji-gui.ps1` | `swarm_gui.py` only | `-HttpPort`→`--http-port`, `-Lan`→`--http-host 0.0.0.0`, `-Offline`→`--offline` (no outbound geodata requests at all: swisstopo LiDAR/terrain, cadastral survey, OSM; the obstacle map and Pick building use only `geodata_cache\`; map tiles are fetched by the browser and are unaffected), `-NoBuildingLookup` (older alias of `-Offline`), `-GeodataCache`→`--geodata-cache`. Run this alone at the office to **prepare a site** (draw the geofence or pan over it) so the field can run `-Offline`. `-PrintArgs` as above |
 | `.\dji-bench.ps1` | `preflight_bench.py` in **this** terminal (no panes) | `-Hardware`→`--hardware`, `-Android`→`--android`, `-Only`/`-Skip`→`--only`/`--skip`, `-Drones`→`--drones`, `-Keep`→`--keep`, `-List`→`--list`. See [Pre-flight bench](#pre-flight-bench-preflight_benchpy) |
 
@@ -1307,7 +1400,7 @@ with one PASS / WARN / SKIP / FAIL table and `BENCH PASSED` or `BENCH FAILED` (e
 
 | Tier | Flag | Covers |
 | --- | --- | --- |
-| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; four simulated flights |
+| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; the swarm law in closed loop on a fleet model with the measured delays (`bench/law_replica.py`); four simulated flights |
 | hardware | `--hardware` | **read-only**, drones on the ground, elevated, no controller running: the wrapper answers, per-slot telemetry is fresh/finite/has GPS, VS is off, video arrives; RC discovery, each broker, `LINK:` diagnostics, the link scan, the identity probe. It can only send `LINKDIAG` and `IDCHECK:` (a guard raises on anything else) |
 | android | `--android` | compiles both apps with Gradle (slow; Android Studio's JBR as `JAVA_HOME`) |
 
@@ -1315,7 +1408,9 @@ Files, all in `AOS server/`: `preflight_bench.py` (runner and check **registry**
 checks there), `bench/common.py` (a check prints one `RESULT:` line and exits 0 PASS, 1 FAIL,
 77 SKIP or 78 WARN), `bench/static_checks.py`, `bench/unit_checks.py`,
 `bench/sitl_scenarios.py`, `bench/sitl_run.py`, `bench/fake_ds_wrapper.py`,
-`bench/hardware_checks.py`, `bench/android_build.py`, and `bench/mutants.py` (below).
+`bench/hardware_checks.py`, `bench/android_build.py`, `bench/law_replica.py` (the closed-loop
+replica that flies `swarm_law.py`; `--list` and `--study NAME` give the tuning runs), and
+`bench/mutants.py` (below).
 
 **The simulated flights (SITL)** run the real scripts unmodified through `bench/sitl_run.py`,
 which puts `bench/fake_ds_wrapper.py` into `sys.modules["ds_wrapper"]`, arms a **network
@@ -1337,25 +1432,33 @@ hovering drone never looks like a frozen feed.
   - full stick into a building footprint (east) and a rectangle (north) until the leading drones
     are inside the avoidance radius, then 3 s more (closest approach proven, no min-separation
     stop while the stick shields are on), then west past a compact building that is avoided as
-    its ellipse (every drone must get past it), the formation reset between them while held;
+    its ellipse (every drone must get past it), then west again dead on its axis when the
+    slide is on, the formation reset between them while held;
     Start refused with a drone inside that ellipse but outside its footprint;
-  - a map edit while swarming; climb/yaw; convexhull with point-inwards; the demostitch fan's
-    spread; the vertical plane on and off; gimbal; a clip, whose poses must take their bearing
-    from `heading`; the image-stream feed;
+  - a map edit while swarming; climb/yaw; convexhull with point-inwards, a drone alone in the
+    flock (it must take the yaw stick) and the look-direction gap fill (off with the cameras
+    down); the demostitch fan's spread; the vertical plane on and off; gimbal; a clip, whose
+    poses must take their bearing from `heading`; the image-stream feed;
   - the geofence's soft inward push, then a breach (the breached drone must leave the flock:
-    `n_neighbours` in `swarm_debug.csv`);
+    `n_neighbours` in `swarm_debug.csv`, and the slide must split round a building on a
+    centroid that does not count it);
   - a GPS dropout and a frozen feed with the stick held (the dropped drone must be braked), an
     RC outage (reconnect, `VS:` rate and `LINK:` diagnostics back);
   - joystick loss mid-manoeuvre (neutral sticks during the grace period, then STOP);
   - restart, min-separation on a non-adjacent pair, two re-cross-wired Starts with the **GUI
     Stop** route between them, garbled (NaN) telemetry, shutdown;
-  - then the flight logs and an intrusion check over every phase.
+  - then the flight logs and an intrusion check over every phase. The logs must show the
+    swarm law's terms: the stick taken off at the obstacle, `obs_prox`, the damper, the
+    obstacle damping at the fence, the slide's sideways stick, and a core term of exactly 0
+    while the core is off. The banner at boot must give the settings asked for.
 - `sitl_rotation`: the GUI Rotation check on the server path: refused with two drones 2 m
   apart (nothing armed), then with drone 2 flying its commands rotated 90° and drone 3
   N/E-swapped: verdicts must be OK / ROTATED / SWAPPED.
 - `sitl_limits`: `--slow 0.3 --max-alt 12` on 3 drones on the server path, full stick and full
   climb: every command within `MAX_CMD_MPS`×0.3, the altitude held at the ceiling. The
   operator's config (`Slow` 1.0, `MaxAlt` 100) never reaches either, so `sitl_flight` cannot.
+  Then the vertical-plane wall is held against the ceiling with full climb: its setpoints
+  must keep more than 60 % of their spread.
 - `sitl_joystick`: `joystick_controller.py`: VS toggle, stick response, the s2 LAND edge.
 
 Gotchas:
@@ -1376,6 +1479,14 @@ Gotchas:
   drones feel the wall, the rest close on them until the failsafe trips late (5 Hz telemetry: at
   1.7 m for a 2.0 m setting) and brakes to ~1.0 m, and the bench accepts that stop with a 0.5 m
   near-collision floor.
+- The obstacle stick shield is proven on the logged stick: at its closest, the front drone
+  must keep less than 50 % of the stick into the obstacle (measured 16 %). The 2.0 m
+  closest-approach floor no longer shows the shield, because the obstacle damping stops the
+  drones farther out without it.
+- `python bench/sitl_scenarios.py flight --run-dir DIR --launcher-args="-CCore 1.5"` flies
+  the flight with other launcher parameters. On 2026-11-26 it passed with the core on, and
+  with every ported term off.
+- `sitl_flight` takes about 200 s of its 300 s limit.
 - The MQTT path's 15 Hz rate floor has little margin: the slowest loop is ~16.8 Hz (fetches,
   6 drones, during the Start-edge identity probes). A heavily loaded PC can fail it.
 
@@ -1387,18 +1498,23 @@ repo's wire-layout sources. `dji-flocking.ps1` prints a reminder (it never block
 launches code the bench has not passed on (`preflight_bench.py --stamp-status`, which also names
 any check that passed only as WARN or SKIP).
 
-**Does the bench still catch what it should?** `python bench/mutants.py` (opt-in, ~45 min)
-plants 31 realistic faults one at a time in a scratch copy of the working tree (a wrong field
+**Does the bench still catch what it should?** `python bench/mutants.py` (opt-in, ~2 h)
+plants 45 realistic faults one at a time in a scratch copy of the working tree (a wrong field
 index, a dropped force term, a failsafe step removed, the app's axis transpose reverted, a GUI
 button wired to the wrong action, ...) and runs the checks expected to catch each. Every one
 must be CAUGHT; a MISSED mutant is a fault class that would reach the field. Run it after
 changing the bench or the code a mutant targets (a moved target reports STALE: update the
-mutant). `--list`, `--only M01,N24`. When you add a check for a new failure mode, add the
+mutant). `--list`, `--only M01,N24`, `-v` (the assertions that caught each). When you add a check for a new failure mode, add the
 mutant that proves it. History: on 2026-11-25 the first 21 (M01-M21) went through the then
 bench, which caught 4; after the bench was extended all 27 were caught. N28/N29 (2026-11-26)
 remove each stick shield; N28 first slipped through (the neighbour shield alone kept the
 formation apart) until the obstacle pushes gained a 2.0 m closest-approach floor. N30/N31 drop
-the obstacle ellipses from the avoidance and from the Start gate.
+the obstacle ellipses from the avoidance and from the Start gate. N32-N45 (2026-11-26) are
+for the terms ported from the sim: the slide, the lone hull drone, the gap fill, the wall at
+the ceiling, each new setting reaching the law, the flock's members and the yaw stick's
+curve. N28 slipped through a second time (with the obstacle damping the drones stop more than
+2.0 m out without the shield) until the logged-stick check. The scratch copy now includes
+untracked files, because a new module is imported before it is added to git.
 
 ### Browser GUI (`swarm_gui.py`)
 Runs in its **own** terminal (no admin, any Python ≥3.7) — it never touches `ds_wrapper`,

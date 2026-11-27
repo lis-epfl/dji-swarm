@@ -92,6 +92,7 @@ _SWARM_COLS = [
     'plane_on', 'plane_az', 'plane_off', 'v_up', 'alt_cmd',
     # Appended at the end so the existing columns keep their positions.
     'v_n_stick', 'v_e_stick',
+    'v_n_damp', 'v_e_damp', 'v_n_core', 'v_e_core', 'obs_prox',
 ]
 
 # Stream name -> (filename, column list).
@@ -232,7 +233,9 @@ class FlightLogger:
                         link_sq=None, link_down=None, link_up=None,
                         plane_on=0, plane_az=None, plane_off=None,
                         v_up=None, alt_cmd=None,
-                        v_n_stick=None, v_e_stick=None):
+                        v_n_stick=None, v_e_stick=None,
+                        v_n_damp=None, v_e_damp=None,
+                        v_n_core=None, v_e_core=None, obs_prox=None):
         """Log the Olfati-Saber decomposition for one drone (swarm mode only).
         v_n_obs/v_e_obs is the virtual-obstacle + geofence repulsion term
         (optional, defaults 0 so callers without obstacles stay unchanged).
@@ -251,7 +254,11 @@ class FlightLogger:
         v_n_stick/v_e_stick is this drone's share of the stick after the
         obstacle and neighbour shields (v_*_des is the raw shared stick), so
         v_*_total = v_*_stick + v_*_corr + v_*_obs before the clamp and
-        --slow; blank in logs written before the shields existed."""
+        --slow; blank in logs written before the shields existed.
+        v_*_damp is the close-range damper's term, v_*_core the hollow
+        core's (both are also in the sum above), and obs_prox the drone's
+        obstacle proximity (0 clear, 1 at a surface), which fades the
+        core; blank in logs written before swarm_law.py existed."""
         self._enqueue('swarm', {
             'drone_id': drone_id,
             'v_n_des': v_n_des,
@@ -276,6 +283,11 @@ class FlightLogger:
             'alt_cmd': alt_cmd,
             'v_n_stick': v_n_stick,
             'v_e_stick': v_e_stick,
+            'v_n_damp': v_n_damp,
+            'v_e_damp': v_e_damp,
+            'v_n_core': v_n_core,
+            'v_e_core': v_e_core,
+            'obs_prox': obs_prox,
         })
 
     # ------------------------------------------------------------------ #

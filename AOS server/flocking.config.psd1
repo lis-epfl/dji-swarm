@@ -260,6 +260,43 @@
     # CLI: -EllipseMaxExcess / -EllipseCap
     EllipseMaxExcess = 5.0
     EllipseCap = 1.5
+    # Terms ported from the Unity sim on 2026-11-26. NOT YET FLOWN. Each is
+    # off at 0. The damping gains are well below the sim's on purpose: the
+    # sim reads velocity with no delay, the fleet's telemetry is ~0.6 s late.
+    #   C2Beta   damping of the obstacle/geofence force: a drone's measured
+    #            velocity across an obstacle's surface is opposed inside DObs,
+    #            so it does not rebound. 0-1 (the sim flies 1.6).
+    #   MaxObs   smooth ceiling on the obstacle/geofence force, m/s (0 = none).
+    #   CDamp    close-range damper: the closing speed of two drones nearer
+    #            than DDamp metres is opposed, equally on both. It never
+    #            pulls drones together. 0-0.5 (the sim flies 2.0 within 3 m;
+    #            within 3 m it does nothing here, min-separation comes first).
+    #   CCore    hollow swarm core, as its gain (the sim flies 1.5): a
+    #            virtual obstacle on the swarm's centroid pushes every drone
+    #            out onto the convex hull, so in convexhull heading every
+    #            camera faces outward. Needs 3 drones. Off by default: drones
+    #            on one ring stand 14 % closer than in the lattice. Try 1.5
+    #            for convexhull flights at 8 m spacing or more.
+    #   SlideHeadOn  slide round obstacles avoided as ellipses: the part of
+    #            the stick the obstacle shield removes is turned along the
+    #            ellipse on head-on approaches, so a drone flown square at a
+    #            compact building flows round it. 0-1.5 (the sim flies 0.8).
+    #            Footprints, rectangles and the geofence never slide. Keep
+    #            CDamp at 0.4 / DDamp at 8 with it: alone it brought pairs
+    #            to 1.0 m at a building in simulation.
+    #   LookGapShift  convexhull heading: the two hull drones either side of
+    #            the command frame's forward direction turn toward it by up to
+    #            this many degrees when neither is within 20 deg of it.
+    # The damper, the core and the slide are off on a vertical-plane wall.
+    # CLI: -C2Beta / -MaxObs / -CDamp / -DDamp / -CCore / -SlideHeadOn /
+    #      -LookGapShift
+    C2Beta = 0.5
+    MaxObs = 0.0
+    CDamp = 0.4
+    DDamp = 8.0
+    CCore = 0.0
+    SlideHeadOn = 0.8
+    LookGapShift = 15.0
 
     # --- Automatic obstacle map (GUI "Build obstacle map") ---
     # $true = the GUI makes NO outbound geodata requests (swisstopo LiDAR and

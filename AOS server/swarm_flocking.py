@@ -128,13 +128,10 @@ from olfati_saber import (
     OlfatiSaber,
     ObstacleAvoidance,
     gps_to_local,
-    clamp_mag2,
     rect_to_ne,
     polygon_to_ne,
     point_in_polygon,
     obstacles_near,
-    remove_inward,
-    neighbour_shield,
     avoidance_ellipse,
     avoidance_ellipses,
     ellipse_to_ne,
@@ -147,6 +144,14 @@ from olfati_saber import (
 # reloads on the GUI's {"action": "reload_shapes"} hint and re-verifies the
 # file at every swarming Start. See shapes_sync.py.
 from shapes_sync import ShapesReader
+# The composed horizontal law: what is summed into each drone's command, in
+# which order, and when a term is off. Pure, so the closed-loop replica
+# (bench/law_replica.py) flies the same code.
+from swarm_law import (
+    FlockLaw, LawSettings,
+    DEFAULT_C2_BETA, DEFAULT_MAX_OBS, DEFAULT_C_DAMP, DEFAULT_D_DAMP_M,
+    DEFAULT_C_CORE, DEFAULT_SLIDE_HEAD_ON,
+)
 from image_stream_feed import ImageStreamPublisher
 from clip_recorder import (
     ClipRecorder, DEFAULT_RECORDING_DIR, DEFAULT_MAX_SECONDS,
@@ -165,9 +170,10 @@ from joystick_controller import (
     _deadzone,
     heading_hold_rate,
     integrate_target_heading,
+    yaw_stick_rate,
+    MAX_TARGET_LEAD_DEG,
     MAX_PITCH_MPS,
     MAX_ROLL_MPS,
-    YAW_RATE_DEG_S,
     VERT_RATE_MPS,
     MIN_ALT_M,
     MAX_ALT_M,
@@ -206,6 +212,25 @@ MIN_SAT_COUNT = 6
 # ground identical samples last much longer, so this only applies while armed.
 STALE_TELEMETRY_S = 1.5
 
+# Convex-hull heading with ONE drone left in the flock (the rest fenced out or
+# dropped): after this long alone it gets the yaw stick, because one drone has
+# no hull and its heading would otherwise freeze. The delay stops a neighbour's
+# one-tick telemetry dropout from swinging it round.
+LONE_HULL_AFTER_S = 1.0
+
+# Look-direction gap fill for the convex-hull heading rule (sim:
+# SwarmManager.fillLookDirectionGap, lookGapCoverageDeg, lookGapMaxShiftDeg).
+# The outward rule leaves a blind spot straight ahead when the swarm splits
+# round a building; the fill turns the two hull drones either side of the look
+# direction toward it by clamp(gap - coverage, 0, max shift). The defaults take
+# a front pair at +-50 deg to +-35 deg. --look-gap-shift 0 turns it off.
+DEFAULT_LOOK_GAP_SHIFT_DEG = 15.0
+LOOK_GAP_SHIFT_MAX_DEG = 45.0
+LOOK_GAP_COVERAGE_DEG = 20.0
+# At or below this gimbal pitch the cameras look down (sim:
+# FPVCameraScript.NadirPitch) and there is no forward direction to fill.
+LOOK_GAP_NADIR_PITCH_DEG = -60.0
+
 # Floor for the shared altitude target seeded when swarming starts. The seed is
 # the average altitude of the drones we actually have telemetry from; if that
 # average is below this (e.g. drones still on the ground) we climb to this instead.
@@ -230,6 +255,11 @@ DEFAULT_MIN_SEPARATION_M = 3.0
 # footprint and the fence): no stop, closest pair 3.4-4.0 m; open-sky flight
 # is identical. The gap stays above both min-separation settings (2 m in the
 # config, 3 m here) because the pair settles ~0.3 m inside it.
+# Those numbers are optimistic. bench/law_replica.py flies the measured delay
+# (0.40 s dead time + 0.25 s lag) and the obstacle force's present gate: 6
+# drones at 8 m spacing then hold 3.2 m apart and 2.9 m off the wall, 10 hold
+# 2.8 m, and the row held at a wall has a gain margin of only about 1.5
+# (TODO.md, "Tune obstacle avoidance").
 DEFAULT_D_SHIELD_M = 10.0
 DEFAULT_NEIGHBOUR_GAP_M = 4.0
 DEFAULT_NEIGHBOUR_DECEL = 1.5
@@ -290,7 +320,8 @@ PROBE_CLEARANCE_M = 2.0 * 1.4142 * PROBE_SPEED_MPS * PROBE_PULSE_S
 
 
 # ---------- helpers ----------
-# (gps_to_local / clamp_mag2 / the OlfatiSaber class moved to olfati_saber.py)
+# (gps_to_local / the OlfatiSaber class moved to olfati_saber.py; the sum of
+# each drone's command terms and its clamp are in swarm_law.py)
 
 def body_to_world(v_forward, v_right, heading_deg):
     """Rotate body-frame (forward, right) velocity into world (north, east).
@@ -1177,7 +1208,8 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         min_separation=DEFAULT_MIN_SEPARATION_M, avoid=None,
         plane_ctrl=None, max_alt=MAX_ALT_M, recorder=None,
         pose_solver=None, img_stream=None, shapes_reader=None,
-        nbr_gap=0.0, nbr_decel=DEFAULT_NEIGHBOUR_DECEL):
+        nbr_gap=0.0, nbr_decel=DEFAULT_NEIGHBOUR_DECEL,
+        law_settings=None, look_gap_shift=0.0):
     print("\n--- Olfati-Saber Swarm Mode ---")
     print(f"  Drones: {sorted(swarm.drones.keys())}")
     print(f"  c_vm={olfati.c_vm}  r0_coh={olfati.r0_coh}  scale={olfati.scale}")
@@ -1187,6 +1219,20 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
           + ", neighbour "
           + (f"gap {nbr_gap:.1f} m / brake {nbr_decel:.1f} m/s²"
              if nbr_gap > 0 and nbr_decel > 0 else "OFF"))
+    if law_settings is None:
+        law_settings = LawSettings(nbr_gap=nbr_gap, nbr_decel=nbr_decel,
+                                   max_cmd=MAX_CMD_MPS,
+                                   min_stick_mps=0.1 * MAX_PITCH_MPS)
+    law = FlockLaw(olfati, avoid, law_settings)
+    print("  Obstacle force: "
+          + (f"damping {avoid.c2_beta:g}" if avoid is not None
+             and avoid.c2_beta > 0 else "no damping")
+          + (f", ceiling {avoid.max_obs:g} m/s" if avoid is not None
+             and avoid.max_obs > 0 else ", no ceiling"))
+    print("  Swarm law: " + law_settings.describe())
+    print("  Hull look-direction gap fill: "
+          + (f"up to {look_gap_shift:g} deg toward the command frame"
+             if look_gap_shift > 0 else "OFF"))
     ell_cap = avoid.ellipse_cap if avoid is not None else DEFAULT_ELLIPSE_CAP
     ell_excess = avoid.ellipse_max_excess_m if avoid is not None else 0.0
     print("  Obstacle ellipses: "
@@ -1229,6 +1275,10 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
     # frame (forward=north). Seeded from the swarm mean heading on entering
     # hull mode, then integrated from the stick like a free (unclamped) yaw.
     cmd_frame_yaw = 0.0
+    # Hull mode with ONE drone left in the flock (LONE_HULL_AFTER_S): the id
+    # that gets the yaw stick, and when its candidate was first seen alone.
+    lone_hull = None
+    lone_candidate = (None, 0.0)
     target_alt = INITIAL_ALT_M
     vs_on = False
     last_heading_mode = mode0           # detect GUI mode switches (below)
@@ -1402,6 +1452,9 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
             # plane mode from scratch (below) if the GUI toggle is still on.
             if plane_ctrl is not None:
                 plane_ctrl.reset()
+            # The hollow core's radius is re-seeded from the swarm as it
+            # now stands, not from where it was at the last Stop.
+            law.reset()
             # Re-admit any geofence-breached drones: Stop→Start is the
             # explicit operator action that clears the removed set, and
             # enable_vs_all() below re-arms them along with everyone else.
@@ -1697,12 +1750,26 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         # Demostitch shares the manual path exactly: the stick steers the same
         # target_yaw (= the fan's centre direction); each drone's per-rank
         # offset rides on top of it (below).
-        ff_yaw_rate = ang_z * YAW_RATE_DEG_S * speed_scale
+        ff_yaw_rate = yaw_stick_rate(ang_z, speed_scale)
         if not hull_mode:
             target_yaw = integrate_target_heading(
                 target_yaw, ff_yaw_rate, dt, swarm_mean_heading(swarm))
         else:
-            cmd_frame_yaw = _wrap180(cmd_frame_yaw + ff_yaw_rate * dt)
+            # A lone drone servos its nose onto this frame (below), so while
+            # the frame is within the lead of its heading it gets the same
+            # anti-windup as the manual target. Farther off (the drone is
+            # still swinging round after the flock shrank to it) the frame
+            # stays a free integrator: clamping it there would jump the
+            # direction stick-forward flies.
+            lone_t = (swarm.drones[lone_hull].telemetry
+                      if lone_hull in swarm.drones else None)
+            lone_hdg = lone_t.get('heading') if lone_t else None
+            if (lone_hdg is not None and abs(_wrap180(
+                    cmd_frame_yaw - lone_hdg)) <= MAX_TARGET_LEAD_DEG):
+                cmd_frame_yaw = integrate_target_heading(
+                    cmd_frame_yaw, ff_yaw_rate, dt, lone_hdg)
+            else:
+                cmd_frame_yaw = _wrap180(cmd_frame_yaw + ff_yaw_rate * dt)
         # Shared altitude target (horizontal mode). In vertical-plane mode the
         # per-drone setpoints below take over and the climb stick moves the
         # whole wall instead; this keeps integrating so the hand-back on exit
@@ -2013,11 +2080,62 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         # Geofence-breached drones must not steer the flock's facing.
         hull_targets = None
         if hull_mode:
+            # Look-direction gap fill (sim: fillLookDirectionGap): the two hull
+            # drones whose headings bracket the look direction turn toward it,
+            # so a swarm split round a building keeps a camera on where it is
+            # flying. The look direction is the command frame's yaw: what
+            # stick-forward flies along, the analogue of the sim's body yaw.
+            # Off with the cameras at or below nadir (a downward camera has no
+            # direction to fill); a wall forces manual heading, so plane mode
+            # never gets here.
+            look = None
+            gp_now = (last_gimbal if last_gimbal is not None
+                      else DEFAULT_GIMBAL_PITCH)
+            if look_gap_shift > 0 and gp_now > LOOK_GAP_NADIR_PITCH_DEG:
+                look = cmd_frame_yaw
             hull_targets = heading_ctrl.update(
                 {did: pos for did, (pos, _, _, _) in snap.items()
-                 if did not in removed}, dt)
+                 if did not in removed}, dt, look_deg=look,
+                look_coverage_deg=LOOK_GAP_COVERAGE_DEG,
+                look_max_shift_deg=look_gap_shift)
             if meta is not None:
                 meta["hull_boundary"] = heading_ctrl.boundary_ids()
+                lg = heading_ctrl.look_gap or {}
+                meta["look_gap"] = {
+                    "on": bool(lg.get("fill_active")),
+                    "pair": lg.get("pair"),
+                    "shift_deg": lg.get("shift_deg"),
+                    "gap_deg": lg.get("gap_deg"),
+                    "max_gap_deg": lg.get("max_gap_deg")}
+
+        # A lone drone is not a swarm (sim: SwarmRegistry.TryGetLoneDrone). One
+        # drone has no hull edge, so the hull rule gives it no target: its yaw
+        # rate was 0 and the yaw stick turned only the command frame. It now
+        # gets the stick: it servos its nose onto cmd_frame_yaw, so
+        # stick-forward flies where its camera looks. The frame is NOT snapped
+        # to its heading (the sim locks the pilot's body to the drone): that
+        # would turn the direction a held stick is flying. The drone turns to
+        # the frame instead. Debounced, so one tick of a neighbour's dropout
+        # does not swing it round.
+        flock_ids = [did for did in snap if did not in removed]
+        candidate = (flock_ids[0]
+                     if hull_mode and len(flock_ids) == 1 else None)
+        if candidate != lone_candidate[0]:
+            lone_candidate = (candidate, now)
+        new_lone = (candidate if candidate is not None
+                    and now - lone_candidate[1] >= LONE_HULL_AFTER_S else None)
+        if new_lone != lone_hull:
+            if new_lone is not None:
+                print(f"[heading] drone {new_lone} is alone in the flock — "
+                      f"the yaw stick steers it")
+            elif hull_mode:
+                print("[heading] hull rule back in charge of every heading")
+            if logger:
+                logger.log_drone_command(
+                    0, "EVENT", cmd=f"HULL_LONE:{new_lone or 0}")
+            lone_hull = new_lone
+        if meta is not None:
+            meta["hull_lone"] = lone_hull
 
         # Demo-stitch heading control: the laterally-middle drone points at
         # the shared target_yaw, neighbours fan out by stitch_offset per rank
@@ -2160,15 +2278,22 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         # Neighbour shield inputs, snapshotted once so the drone order cannot
         # matter: every placed drone (fenced-out ones too — still aircraft),
         # with the velocity it is being SENT right now. That is known
-        # exactly, where telemetry vx/vy is fresh at only ~1-2 Hz; a braked
+        # exactly, where telemetry vx/vy shows it ~0.8 s late; a braked
         # or fenced-out drone reads 0, which is what it is flying. Off on a
         # vertical wall, as in the sim: stacked drones are horizontally
         # ~0 m apart by design, and the 3D min-separation check covers them.
-        nbr_on = (nbr_gap > 0 and nbr_decel > 0 and plane_corr is None
-                  and plane_alt is None)
-        nbr_state = ({j: (snap[j][0], (swarm.drones[j].pitch,
-                                       swarm.drones[j].roll))
-                      for j in snap} if nbr_on else {})
+        horizontal = plane_corr is None and plane_alt is None
+        nbr_state = {j: (snap[j][0], (swarm.drones[j].pitch,
+                                      swarm.drones[j].roll))
+                     for j in snap}
+        # The composed law (swarm_law.py): once per tick it takes the flock's
+        # members (fenced-out drones are not members) for the centroid, the
+        # hollow core's radius and the slide's aim test; then one call per
+        # drone below sums that drone's terms.
+        law.begin_tick(
+            {j: (snap[j][0], snap[j][1]) for j in snap if j not in removed},
+            (v_n_des, v_e_des), d_ref,
+            (rects_ne, fence_ne, polys_ne, ells_ne), dt, horizontal)
         for did, ctrl in swarm.drones.items():
             if did not in snap:
                 continue  # no fix → DroneController holds last set_velocity
@@ -2181,7 +2306,13 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
                     # heading (no stick feed-forward); interior drones hold
                     # their current heading (rate 0).
                     drone_target = hull_targets.get(did)
-                    if drone_target is None:
+                    if did == lone_hull:
+                        # Alone in the flock: no hull, the stick steers it.
+                        drone_target = cmd_frame_yaw
+                        cmd_yaw_rate = heading_hold_rate(
+                            cmd_frame_yaw, hdg, ff_yaw_rate,
+                            p_scale=speed_scale)
+                    elif drone_target is None:
                         cmd_yaw_rate = 0.0
                         drone_target = hdg  # for the dry-run printout
                     else:
@@ -2214,48 +2345,26 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
                 # already been folded into this drone's altitude setpoint; a
                 # drone the plane could not place (no altitude reported) falls
                 # back to the horizontal path.
-                if plane_corr is not None and did in plane_corr:
-                    v_n_corr, v_e_corr = plane_corr[did]
-                else:
-                    v_n_corr, v_e_corr = olfati.GetSwarmAcceleration(
-                        self_pos, self_vel, neighbours, d_ref=d_ref,
-                    )
-                # Virtual obstacles + geofence soft repulsion (β-agent term).
-                # Deliberately NOT projected onto the plane: avoidance is the
-                # stronger authority and the plane's restoring term is clamped
-                # (MAX_PLANE_MPS) so it can never win an argument with it.
-                o_n, o_e = 0.0, 0.0
-                frames = []
-                if avoid is not None and (rects_ne or polys_ne or ells_ne
-                                          or fence_ne):
-                    o_n, o_e = avoid.GetObstacleForce(
-                        self_pos, self_vel, rects_ne, fence_ne, polys_ne,
-                        ells_ne)
-                    frames = avoid.shield_frames(
-                        self_pos, rects_ne, fence_ne, polys_ne,
-                        ells_ne=ells_ne)
-                # Stick shields (DEFAULT_D_SHIELD_M): this drone's share of
-                # the stick, minus the part flying it into an obstacle or the
-                # fence, then minus the part closing on a neighbour too fast.
-                # Only ever removes stick. The neighbour shield works in what
-                # is actually flown (post --slow), hence the scale round trip.
-                v_n_stick, v_e_stick = remove_inward(v_n_des, v_e_des, frames)
-                if nbr_on and speed_scale > 0:
-                    v_n_stick, v_e_stick = neighbour_shield(
-                        v_n_stick * speed_scale, v_e_stick * speed_scale,
-                        self_pos,
-                        [nbr_state[j] for j in nbr_state if j != did],
-                        nbr_decel, nbr_gap, frames)
-                    v_n_stick /= speed_scale
-                    v_e_stick /= speed_scale
-                v_n_total = v_n_stick + v_n_corr + o_n
-                v_e_total = v_e_stick + v_e_corr + o_e
-                v_n_total, v_e_total = clamp_mag2(v_n_total, v_e_total, MAX_CMD_MPS)
-                # --slow: scale the combined command (joystick desired + swarm
-                # correction) uniformly so the whole motion just runs slower —
-                # the relative behaviour being tuned keeps its shape.
-                v_n_total *= speed_scale
-                v_e_total *= speed_scale
+                # The other terms and the sum are swarm_law.FlockLaw.command:
+                # the obstacle + geofence force (deliberately NOT projected
+                # onto the plane: avoidance outranks the plane's clamped
+                # restoring term), the stick shields or the slide, the
+                # close-range damper, the hollow core, the MAX_CMD_MPS clamp
+                # and --slow. The damper sees every placed aircraft (a
+                # fenced-out hoverer is still something to not run into); the
+                # neighbour shield sees them with the velocity each is being
+                # SENT, known exactly.
+                wall_corr = (plane_corr[did] if plane_corr is not None
+                             and did in plane_corr else None)
+                cmd = law.command(
+                    self_pos, self_vel, hdg, neighbours,
+                    [(snap[j][0], snap[j][1]) for j in snap if j != did],
+                    [nbr_state[j] for j in nbr_state if j != did],
+                    speed_scale, corr=wall_corr)
+                v_n_corr, v_e_corr = cmd["corr_n"], cmd["corr_e"]
+                o_n, o_e = cmd["obs_n"], cmd["obs_e"]
+                v_n_stick, v_e_stick = cmd["stick_n"], cmd["stick_e"]
+                v_n_total, v_e_total = cmd["v_n"], cmd["v_e"]
                 # Altitude: the swarm's shared absolute target, unless the wall
                 # (or its exit ramp) owns this drone's altitude. This is the
                 # ONLY place a per-drone altitude is commanded.
@@ -2295,7 +2404,12 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
                               if plane_vup is not None
                               and did in plane_vup else None),
                         alt_cmd=round(alt_cmd, 2),
-                        v_n_stick=v_n_stick, v_e_stick=v_e_stick)
+                        v_n_stick=v_n_stick, v_e_stick=v_e_stick,
+                        v_n_damp=round(cmd["damp_n"], 4),
+                        v_e_damp=round(cmd["damp_e"], 4),
+                        v_n_core=round(cmd["core_n"], 4),
+                        v_e_core=round(cmd["core_e"], 4),
+                        obs_prox=round(cmd["prox"], 3))
                 # DJI VS is in GROUND/VELOCITY mode (SwarmActivity sets
                 # FlightCoordinateSystem.GROUND), so pitch = north m/s and
                 # roll = east m/s. We send world-frame velocities directly —
@@ -2583,6 +2697,60 @@ def main():
                          f"width, 1-2 (default {DEFAULT_ELLIPSE_CAP:g}, the "
                          "sim's; 1 = the enclosing circle). Longer ellipses "
                          "have flatter sides.")
+    ap.add_argument("--c2-beta", type=float, default=DEFAULT_C2_BETA,
+                    help="Damping of the obstacle/geofence force (default "
+                         f"{DEFAULT_C2_BETA:g}; 0 = off): the part of a "
+                         "drone's measured velocity across an obstacle's "
+                         "surface is opposed inside --d-obs, so it does not "
+                         "rebound. Must stay below 1: telemetry is ~0.6 s "
+                         "late, and the sim's 1.6 would oscillate here.")
+    ap.add_argument("--max-obs", type=float, default=DEFAULT_MAX_OBS,
+                    metavar="MPS",
+                    help="Smooth ceiling on the summed obstacle/geofence "
+                         f"force in m/s (default {DEFAULT_MAX_OBS:g}; 0 = "
+                         "none). It is f/sqrt(1+f^2/max^2), so it lowers the "
+                         "push everywhere, not only at the top: a setting of "
+                         "6 cuts the 6.2 m/s push at a surface to 4.3.")
+    ap.add_argument("--c-damp", type=float, default=DEFAULT_C_DAMP,
+                    help="Close-range damper gain (default "
+                         f"{DEFAULT_C_DAMP:g}; 0 = off): the closing speed of "
+                         "two drones nearer than --d-damp is opposed, equally "
+                         "on both. Never pulls drones together. Must stay "
+                         "below 0.5 (both drones of a pair act, and telemetry "
+                         "is ~0.6 s late). Off on a vertical-plane wall.")
+    ap.add_argument("--d-damp", type=float, default=DEFAULT_D_DAMP_M,
+                    metavar="M",
+                    help="Close-range damper range in metres (default "
+                         f"{DEFAULT_D_DAMP_M:g}; 0 = off).")
+    ap.add_argument("--c-core", type=float, default=DEFAULT_C_CORE,
+                    help="Hollow swarm core, as its repulsion gain (default "
+                         f"{DEFAULT_C_CORE:g}; 0 = off; the sim flies 1.5): a "
+                         "virtual obstacle on the swarm's centroid (half the "
+                         "swarm's mean radius) pushes every drone out onto "
+                         "the convex hull, so in convexhull heading mode "
+                         "every camera faces outward. Needs 3 drones. Fades "
+                         "out beside obstacles; off on a vertical-plane wall.")
+    ap.add_argument("--slide-head-on", type=float,
+                    default=DEFAULT_SLIDE_HEAD_ON, metavar="FRACTION",
+                    help="Slide round obstacles that are avoided as ellipses "
+                         f"(default {DEFAULT_SLIDE_HEAD_ON:g}; 0 = off): the "
+                         "part of the stick the obstacle shield removes is "
+                         "turned along the ellipse for head-on approaches, so "
+                         "a drone flown square at a compact building flows "
+                         "round it. The value is how head-on (0-1.5, as a "
+                         "share of the ellipse's width). Footprints, "
+                         "rectangles and the geofence never slide.")
+    ap.add_argument("--look-gap-shift", type=float,
+                    default=DEFAULT_LOOK_GAP_SHIFT_DEG, metavar="DEG",
+                    help="Convex-hull heading: turn the two hull drones "
+                         "either side of the command frame's forward "
+                         "direction toward it by up to this many degrees "
+                         f"(default {DEFAULT_LOOK_GAP_SHIFT_DEG:g}; 0 = off) "
+                         "when neither is within "
+                         f"{LOOK_GAP_COVERAGE_DEG:g} deg of it, so a swarm "
+                         "split round a building keeps a camera on where it "
+                         "flies. Off with the gimbal at or below "
+                         f"{LOOK_GAP_NADIR_PITCH_DEG:g} deg.")
     ap.add_argument("--shapes-file", default=DEFAULT_SHAPES_FILE,
                     metavar="PATH",
                     help="JSON file the obstacles/geofence/facades are read "
@@ -2657,6 +2825,23 @@ def main():
         ap.error("--ellipse-max-excess must be >= 0 (0 = footprints only)")
     if not (1.0 <= args.ellipse_cap <= 2.0):
         ap.error("--ellipse-cap must be in [1, 2]")
+    if not (0.0 <= args.c2_beta <= 1.0):
+        ap.error("--c2-beta must be in [0, 1] (0 = off; above 1 the loop "
+                 "oscillates at the fleet's telemetry delay)")
+    if args.max_obs < 0:
+        ap.error("--max-obs must be >= 0 (0 = no ceiling)")
+    if not (0.0 <= args.c_damp <= 0.5):
+        ap.error("--c-damp must be in [0, 0.5] (0 = off; above 0.5 a pair "
+                 "oscillates at the fleet's telemetry delay)")
+    if args.d_damp < 0:
+        ap.error("--d-damp must be >= 0 (0 disables the damper)")
+    if not (0.0 <= args.c_core <= 5.0):
+        ap.error("--c-core must be in [0, 5] (0 = no hollow core)")
+    if not (0.0 <= args.slide_head_on <= 1.5):
+        ap.error("--slide-head-on must be in [0, 1.5] (0 = off)")
+    if not (0.0 <= args.look_gap_shift <= LOOK_GAP_SHIFT_MAX_DEG):
+        ap.error(f"--look-gap-shift must be in [0, "
+                 f"{LOOK_GAP_SHIFT_MAX_DEG:g}] (0 = off)")
     if 0 < args.neighbour_gap <= args.min_separation:
         print(f"WARNING: --neighbour-gap {args.neighbour_gap:g} m is not "
               f"above --min-separation {args.min_separation:g} m: pairs held "
@@ -2800,6 +2985,11 @@ def main():
             "neighbour_decel": args.neighbour_decel,
             "ellipse_cap": args.ellipse_cap,
             "ellipse_max_excess": args.ellipse_max_excess,
+            "c2_beta": args.c2_beta, "max_obs": args.max_obs,
+            "c_damp": args.c_damp, "d_damp": args.d_damp,
+            "c_core": args.c_core,
+            "slide_head_on": args.slide_head_on,
+            "look_gap_shift": args.look_gap_shift,
             "shapes_file": args.shapes_file,
             "recording_dir": args.recording_dir,
             "record_max_s": args.record_max_s,
@@ -3073,14 +3263,21 @@ def main():
 
     # Virtual obstacles + geofence repulsion (β-agent term; params in physical
     # metres, converted to the cohesion math's scaled units internally).
-    # c_vm: the C# GetObstacleForce uses the SAME velocity-matching gain as
-    # the cohesion consensus, so the swarm's --c-vm is passed here too
-    # (inert at the default c_vm = 0).
+    # The force's own damping is c2_beta (the sim split it from c_vm, which no
+    # longer feeds the obstacle force) and max_obs is its smooth ceiling.
     avoid = ObstacleAvoidance(d_obs_m=args.d_obs, r0_obs_m=args.r0_obs,
-                              c_obs=args.c_obs, c_vm=args.c_vm,
+                              c_obs=args.c_obs,
                               scale=args.scale, d_shield_m=args.d_shield,
                               ellipse_cap=args.ellipse_cap,
-                              ellipse_max_excess_m=args.ellipse_max_excess)
+                              ellipse_max_excess_m=args.ellipse_max_excess,
+                              c2_beta=args.c2_beta, max_obs=args.max_obs)
+    # Everything else the composed law needs (swarm_law.py).
+    law_settings = LawSettings(
+        nbr_gap=args.neighbour_gap, nbr_decel=args.neighbour_decel,
+        c_damp=args.c_damp, d_damp_m=args.d_damp,
+        hollow_core=args.c_core > 0, c_core=args.c_core,
+        slide_head_on=args.slide_head_on, max_cmd=MAX_CMD_MPS,
+        min_stick_mps=0.1 * MAX_PITCH_MPS)
 
     # GUI-drawn shapes persist across controller restarts in a JSON file next
     # to this script (unless --shapes-file points elsewhere).
@@ -3242,7 +3439,9 @@ def main():
             # swarm_meta, which TelemetryFeedPublisher JSON-encodes at 5 Hz.
             pose_solver=pose_solver, img_stream=img_stream,
             shapes_reader=shapes_reader,
-            nbr_gap=args.neighbour_gap, nbr_decel=args.neighbour_decel)
+            nbr_gap=args.neighbour_gap, nbr_decel=args.neighbour_decel,
+            law_settings=law_settings,
+            look_gap_shift=args.look_gap_shift)
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:

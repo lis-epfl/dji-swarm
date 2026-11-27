@@ -44,6 +44,154 @@ advances a task. Don't delete finished items; tick them.
 - [ ] Check automated motor start
 - [ ] Create synchronised takeoff
 - [ ] Update the flocking algorithm to match `vr_swarm_simulation`
+      - 2026-11-26: the sim's docs, code and git history were compared with this repo
+        (twice, the second time by an independent pass). Twelve sim changes were not here.
+        Eight are now ported, none flown. Three wait for a decision (below). One (the sim's
+        gain values) does not carry over as numbers.
+      - **Ported, not yet flown** (each is off at 0; config keys in `flocking.config.psd1`):
+        - **Obstacle force fixes** (`olfati_saber.py`). The fade-in of the force is the
+          sim's unsquared one, always: the old squared one left the outer part of the field
+          almost dead (0.07 m/s at 4 m, now 0.55; 1.84 m/s at 2.5 m, now 3.14; the same
+          below 1 m). The force has its own damping gain (`C2Beta`, no longer `c_vm`) and
+          an optional smooth ceiling (`MaxObs`).
+        - **Close-range damper** (`CDamp`, `DDamp`): opposes the closing speed of two
+          drones nearer than `DDamp`, equally on both.
+        - **Hollow swarm core** (`CCore`, its gain): a virtual obstacle on the swarm's
+          centroid pushes every drone onto the convex hull.
+        - **Slide round buildings** (`SlideHeadOn`, new `swarm_slide.py`): only for
+          obstacles avoided as ellipses. Footprints, rectangles and the geofence keep the
+          plain shield, because the sim's S8 study lost 7x more drones sliding along flat
+          faces. This is the "drone exactly on an obstacle's axis" case under Obstacle
+          avoidance.
+        - **Wall at the altitude limits** (`swarm_plane.py`): a climb stick held at
+          `MaxAlt` used to flatten a vertical-plane wall against the ceiling (spread 9.16 m
+          to 0.00 m). The wall now moves with the stick only as far as its top or bottom
+          drone has room. Fixed at the floor too, which the sim leaves unfixed.
+        - **A lone drone in `convexhull` heading** gets the yaw stick after 1 s alone in
+          the flock (`LONE_HULL_AFTER_S`). It turns its nose to the command frame. The sim
+          snaps the pilot's frame to the drone instead; here that would turn the direction
+          a held stick is flying.
+        - **Yaw stick**: 40 deg/s at full stick with expo 0.5 (half stick = 31 %), in both
+          controllers and in every heading mode. The sim keeps its plane mode at 60 deg/s
+          linear; here the clamp is 40 deg/s anyway, so full stick is unchanged.
+        - **Look-direction gap fill** (`LookGapShift`, `heading_convexhull.py`): the two
+          hull drones either side of the command frame's forward direction turn toward it.
+          Off with the gimbal at or below -60 deg.
+      - **The sum of a drone's command terms moved** from `swarm_flocking.run()` to the new
+        `swarm_law.py`, so the closed-loop replica (`bench/law_replica.py`) flies the same
+        code as the controller. With every new term off it gives the old sum exactly.
+      - **The damping gains are not the sim's.** The sim reads velocity with no delay. Here
+        a command shows in telemetry about 0.56 s after the control tick, then lags 0.25 s
+        (15 flights, 59 drone-flights, 2026-07-05 to 08-14). A drone damping its own
+        velocity goes unstable at a gain of about 1.4, and a pair at about 0.7. The sim
+        flies 1.6 and 2.0.
+      - **Defaults, chosen on `bench/law_replica.py`** (the real `swarm_law` in closed loop
+        on a fleet model with the measured delay; 3, 6 and 10 drones; most cells 2-4 seeds,
+        buildings 12):
+
+        | Setting | Default | Sim | Why |
+        | --- | --- | --- | --- |
+        | `C2Beta` | 0.5 | 1.6 | By itself it first oscillates at 1.5-2.0. It cuts the swing of a drone pulled at a wall by 5 neighbours from 1.4 m to 0.2 m. |
+        | `MaxObs` | 0 (none) | 4.57 | The smooth form lowers the push everywhere (6.2 to 4.3 m/s at 6). |
+        | `CDamp` / `DDamp` | 0.4 / 8 m | 2.0 / 3 m | Within 3 m it does nothing. At 8 m the closest pair in a wall push rises 3.1 to 3.4 m (6 drones). The lattice first oscillates at 1.2. |
+        | `CCore` | 0 (off) | 1.5 | Stable, and it puts all 10 drones on the hull (8.5 without). But drones on one ring stand 14 % closer. Try 1.5 for convexhull at 8 m spacing or more. |
+        | `SlideHeadOn` | 0.8 | 0.8 | See below. |
+        | `LookGapShift` | 15 deg | 15 deg | Not a stability question. |
+
+        - **The slide has a measured cost.** In the replica the plain shield already got
+          every drone round a compact building, on its axis too, because hover wander
+          breaks the tie. Over 72 passes (6 drones, 8 m spacing) the slide saved 0.4 to
+          2.3 s a building and brought the worst pair from 2.4 m to 1.0 m; with the
+          damper at 0.4 / 8 m, to 1.8 m. Passes that would trip a 3.0 m min-separation:
+          11 without the slide, 29 with it, 13 with it and the damper. Set `SlideHeadOn`
+          to 0 if that trade is not wanted.
+        - The core's numbers were measured before its fade was widened to `d_shield` and
+          its ceiling lowered to 0.75 m/s; both make it gentler.
+        - **Not modelled by the replica:** altitude and the wall, yaw, wind beyond hover
+          wander, GPS bias, outages, `--slow`.
+      - **Bench** (2026-11-27). Full default tier on the final files:
+        `32 PASS, 0 WARN, 0 SKIP, 0 FAIL`, `BENCH PASSED` (about 3.5 min; `sitl_flight`
+        is now 200 s of its 300 s limit).
+        - New steps in the simulated flights: west dead on the compact building's axis, a
+          drone alone in hull mode, the gap fill, flock membership with a fenced-out
+          drone, the wall held against the ceiling (`sitl_limits`), and the law's terms in
+          `swarm_debug.csv`. New unit checks for the yaw stick's curve. New default-tier
+          check `law_replica`.
+        - `bench/mutants.py` has 45 planted faults (14 new, N32-N45; 7 old ones moved to
+          `swarm_law.py`). **45 of 45 caught** on 2026-11-26. A full run is now about 2 h.
+          A sample of nine was run again on 2026-11-27 with `-v`: each was caught by the
+          assertion made for it.
+        - The `swarm_law.py` self-check had no scene with a non-zero obstacle force. It
+          now has scenes beside the rectangle, the ellipse and the fence, and catches a
+          dropped or flipped obstacle term and a dropped fence by itself.
+        - N28 (obstacle stick shield removed) was missed at first: with the obstacle
+          damping the drones stop more than 2.0 m out without the shield. The flight now
+          checks the logged stick (the front drone keeps 16 %; the limit is 50 %).
+        - The flight also passed with `-CCore 1.5`, and with every ported term off
+          (`bench/sitl_scenarios.py flight --launcher-args=...`).
+        - Not covered: flock membership with the slide off and the core on (the scenario
+          gives a WARN in that configuration).
+      - **Found by the simulated flight, to decide:** a drone that becomes alone in
+        `convexhull` heading first turns its nose onto the command frame. Turns of 79 and
+        84 deg at the 40 deg/s clamp were measured, with no stick input. The other choice
+        is the sim's: snap the frame to the drone, which turns the direction of a held
+        stick instead.
+      - **Also seen there:** in the simulated flight a drone dead on a compact building's
+        axis got past without the slide (cohesion and the obstacle force move it off the
+        axis in seconds). This agrees with the replica. The slide's benefit is time, not a
+        stall that it prevents.
+      - **DECIDE: should these three be added?** They are in the sim's flown scene. None is
+        ported.
+        - **Adaptive spread** (sim S7/S9): one swarm-wide number scales the spacing, 0.85
+          among buildings and 1 when a building is on the stick's line 40 m ahead or on
+          open ground, with a 3 s filter. The sim gained about 8 % speed in streets. It
+          would scale the operator's spread knob (the sim ignores its dial while it is
+          on). Large change; its value on a campus is unclear. A held spread of 1.8 flew
+          like it in the sim.
+        - **Wrap Hold** (sim S11): keeps the full spread while a building's centre is
+          inside the formation. Only meaningful with the adaptive spread.
+        - **Route stragglers** (sim S7): turns a drone's pull toward neighbours hidden
+          behind a building round that building. Off in every sim scene, and S7 measured
+          more losses with it and the slide on. Recommendation: do not add.
+      - **Not ported, and why:** the sim's gain values (`a` 0.8, `b` 2.6, `c_obs` 14,
+        `d_obs` 3.5 m, `d_shield` 16 m, `r0_coh` 30). They are tuned for the sim's city and
+        a loop that adds forces as accelerations with no delay.
+      - **Other differences the comparison found, not changed:**
+        - The sim limits the stick vector to magnitude 1. Here each axis is scaled, so a
+          diagonal stick asks for 4.24 m/s.
+        - The sim low-passes the summed swarm term (`SwarmAccelFilterCoefficient` 0.3).
+        - The sim drops a drone that the hull closes over from the boundary in about
+          0.24 s. Here the fixed 0.5 s timer applies (`heading_convexhull.py`).
+        - Cohesion's `c` is 0 here and 0.258 in the sim, so a pair settles at
+          d_ref + 2.58 m here (already noted in `d_ref_from_ax`).
+- [ ] `joystick_controller.py` enables virtual stick on the first joystick packet. Found
+      2026-11-26 by the comparison with the sim; confirmed in the code, not on hardware.
+      - Since 2026-07-06 `readController.py` sends `s1` as a latched toggle that is +1 or -1
+        and starts at +1. The single-drone controller starts with `last_s1 = 0` and reads
+        `s1 == 1` as a rising edge, so `.\dji-joystick.ps1` sends `ENABLE_VS` with no
+        operator action. After that `s1` is never 0, so the stick cannot disable VS.
+      - `swarm_flocking.py` is not affected (its switches are unwired).
+      - The bench misses it: its fake joystick steps `s1` 0, 1, 0, which no real source sends.
+      - Decide how the single-drone path should arm, then fix it and make the bench's fake
+        joystick send what `readController.py` sends.
+- [ ] `s2` is a float gimbal dial since 2026-07-06, and `joystick_controller.py` still reads
+      it as an integer LAND switch (`int(s2) == 1`). LAND is unreachable in normal use, and
+      fires if the dial ever reports exactly 1.0 (the rcjoy bridge clamps to 0.999 for this
+      reason; the Taranis path has no clamp). Decide what `s2` should do here.
+- [ ] `response_monitor.py` divides each GPS displacement by the interval between ARRIVALS
+      at the PC. The aircraft samples every 0.200 s but arrivals jitter (p5 0.08 s, p95
+      0.31 s), which gives its velocity a +19 % bias and 65 % scatter. Dividing by 0.2 s
+      gives 3-7 %. It affects the GUI's live rotation/gain read-out, not control.
+      Found 2026-11-26 from the flight logs.
+- [ ] `clip_replay.py --check-unity` and `unity_stitch_meta.py` are behind the sim: its DJI
+      scene uses a third blend mode (Multiband = 2) since 2026-11-13 and wants the plane
+      sweep on, so the check reports a mismatch against the committed scene. Replay only.
+- [ ] Python 3.7.9 on this PC fails at random under load (about 1 % of runs of a
+      self-check: an access violation, `SystemError: unknown opcode`, or an impossible
+      `TypeError`; each run passes when repeated; Python 3.10 showed none in 250 runs).
+      The sim repo documents an i9-13900K instability (`docs/cpu_instability_13900k.md`).
+      The flight controller runs on this interpreter. Find the cause before a long flight
+      session. Found 2026-11-26.
 - [x] Reject non-finite telemetry. Found by the pre-flight bench on 2026-11-25
       (`sitl_flight`, "garbled telemetry"):
       - `parse_telemetry` accepts `NaN`, and one NaN lat/lon from one drone poisons the
@@ -169,6 +317,9 @@ advances a task. Don't delete finished items; tick them.
           - The faults became `bench/mutants.py` (27 mutants: the 21 plus 6 aimed at the new
             protections). Re-run on the extended bench: **27 of 27 caught**, both baselines
             clean. Full default tier: 29 checks in about 2 min.
+          - 2026-11-26: 45 mutants after the port from the sim (Software, "Update the
+            flocking algorithm"), all caught; 32 checks in about 3.5 min. The scratch copy
+            now includes untracked files, and `-v` lists the assertions that caught each.
 - [ ] Run `.\dji-bench.ps1 -Hardware` with the fleet powered on the ground (elevated
       terminal, DroneSwarmServer up, no controller running); it has never met real RCs.
 - [ ] Test the interface (`swarm_gui.py`)
@@ -231,8 +382,50 @@ advances a task. Don't delete finished items; tick them.
               Mutants N30/N31.
             - Still stalls: a drone exactly on an obstacle's axis (no side to slide to),
               and long flat faces. For those, port the sim's slide rules.
+              - 2026-11-26: the slide is ported for ellipse obstacles (`swarm_slide.py`,
+                `SlideHeadOn` 0.8), not yet flown. It covers the drone on the axis. Long
+                flat faces still stop a drone flown square at them, on purpose (see
+                Software, "Update the flocking algorithm").
           - Fly it: watch `v_*_stick` against `v_*_des` in `swarm_debug.csv`, and whether
             10 m of shield makes the swarm feel sluggish near buildings.
+      - 2026-11-26: **the loop at a wall has little stability margin with the real delay.**
+        Found on `bench/law_replica.py` (the measured 0.40 s dead time + 0.25 s lag; the
+        replica used on 2026-11-25 had 0.3 s of lag only, so its numbers above are
+        optimistic). Not fixed: these are tuning decisions.
+        - **Open sky is stable**: no lattice oscillation at any size or spacing, and none
+          at 3 times the loop gain.
+        - **Full stick into a wall, 8 m spacing, 30 s:**
+
+          | Case | Off the wall | Closest pair | Swing in the last 10 s |
+          | --- | --- | --- | --- |
+          | 6 drones | 2.9 m | 3.2 m | 0.6 m, dies out |
+          | 6 drones, slow end of the model | 2.7 m | 3.0 m | 0.85-1.2 m |
+          | 10 drones | 2.3 m | 2.8 m | 1.4 m |
+          | 10 drones, slow end of the model | 1.7-1.9 m | 1.25-1.5 m | 2.4-3.1 m, sustained |
+
+          The gain margin of the held row is about 1.5 with 6 drones and under 1.25 with
+          10. None of the ported terms fixes it (with them: 10 drones, slow end, closest
+          pair 1.4 to 2.9 m, still swinging 1.3-1.65 m).
+        - **A retune that gives 6 drones a factor of two:** `-DShield 20 -DObs 8 -R0Obs 9`.
+          Ten drones reach about 1.5 with it. Its cost: the front row stands 5.4 m off a
+          wall instead of 3.6 m, and a pass round an 8 x 8 m building loses 8 s instead
+          of 4 s. Checked at 8 m spacing only.
+        - **Tight spacing does not work near obstacles:** at 4 m spacing the closest pair
+          in a wall push is 2.2 m with 6 drones and 0.7-1.6 m with 10.
+        - **Cohesion can pull a drone through a wall.** `R0` 150 makes every drone a
+          neighbour of every other. One drone against 5 on the far side of a 3 m wall stops
+          1.2-1.4 m off it; against 9, it goes through (always at 4 m spacing, 2-4 of 4
+          runs at 8 m). The pull of nine neighbours (0.6-0.7 m/s each) exceeds the 6.2 m/s
+          push. The sim's answer was a shorter cohesion range and a stiffer, capped field
+          (its S6 gains), which do not carry over as numbers. Decide before flying 10
+          drones among buildings.
+        - **Min-separation reads short in cruise.** Telemetry samples of two drones are
+          not simultaneous, so at 3 m/s a pair along the track read 2.78 m when it was
+          4.02 m apart. Ten drones tripped the 3.0 m setting at 5-7 m spacing with true
+          distances of 3.1-4.3 m.
+        - **The dampers are blind below about 0.2 m/s of closing**, because telemetry
+          `vx`/`vy` is truncated to 0.1 m/s. That is the speed of the squeeze at a wall.
+          A range rate from successive positions would not have this dead band.
 - [ ] Find out how reliable swisstopo's mapping of trees and other tall objects is (position,
       outline, height, how up to date). Decides whether it can feed automated obstacle creation.
       - 2026-11-24 research notes (see `AOS server/OBSTACLE_DATA_SOURCES.md`, "Deferred"):
