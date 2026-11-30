@@ -18,8 +18,9 @@ string goes into the bench in the same change. See
 ## What this repo is
 
 A DJI drone-swarm control system. A PC operator drives one or more DJI Mini 3 Pro
-drones with a joystick; commands flow to the drones and live video + telemetry flow
-back. There is **no waypoint navigation in the active path** — control is direct
+drones with a joystick (a spare DJI RC Pro running the LIS_CONTROLLER app, see
+`rc-joystick/`; the Taranis X9D is retired); commands flow to the drones and live
+video + telemetry flow back. There is **no waypoint navigation in the active path** — control is direct
 virtual-stick (joystick) commands. This is a rewrite of an older waypoint-based
 "AOS" (Aerial Observation System) app into a leaner app called **LIS_Swarm**.
 
@@ -74,6 +75,14 @@ no video.
   `PostMessage` calls target this app's `WM_PYWRAPPER_*` message handlers.
 - **Python control scripts** (run against the built `ds_wrapper.*.pyd`):
   - `joystick_controller.py` — primary single-drone joystick driver (UDP joystick or `--cli`).
+    In UDP mode **only the GUI's Start/Stop enable and disable VS** (`GuiArmListener` on UDP
+    :5098, the same port and actions as `swarm_flocking.py`; Start is refused without a fresh
+    joystick packet, and the feed publishes `meta.swarming`/`joystick`/`start_refused`).
+    The joystick's `s1` arms nothing since 2026-11-30: it is a latched toggle (+1/−1, +1 at
+    start; the bridge's C1 flips it), and read as a push button it sent `ENABLE_VS` on the
+    first packet. `s2` is still a LAND edge (removal deferred to the automated-takeoff work,
+    see TODO.md). A joystick lost while VS is on still holds the last command (no watchdog
+    here yet, see TODO.md).
   - `swarm_flocking.py` — multi-drone Olfati-Saber flocking from one joystick. Runs a
     **read-only pre-flight link scan** at startup (`LINKDIAG` per RC, `--no-link-scan` /
     `LinkScan` config key to skip): each aircraft reports its live radio config plus its own
@@ -212,7 +221,9 @@ no video.
     Fed by the flocking loop while swarming, logged to `swarm_debug.csv`
     (`resp_rot_deg`/`resp_gain`) and shown live in the GUI drone cards
     (`meta["resp"]`), so a drone executing commands in the wrong frame is visible
-    in-flight instead of only in offline log analysis. No `ds_wrapper` import.
+    in-flight instead of only in offline log analysis. A GPS displacement is divided by
+    the whole number of 0.2 s sample periods it spans (`sample_span`), never by the
+    arrival interval, which jitters. No `ds_wrapper` import.
   - `udp_joystick_receiver.py` — receives joystick JSON over UDP :5055 (used by the above).
     Also owns `JoystickWatchdog`, the pure policy for what an ARMED swarm flies when that
     feed goes stale (see the [arm-gate gotcha](#critical-gotchas));
@@ -625,8 +636,9 @@ Runs on the DJI RC (RC Pro). Package `com.lisswarm`, DJI SDK v5 (`5.3.0`), arm64
 - Native `.so` libs live in `app/src/main/jniLibs/` and `app/src/main/lib/` (RtspServer,
   ffmpeg_ext, DJI libs, etc.) — these are prebuilt; there is no NDK source here.
 
-### 3. `rc-joystick/` — a DJI RC Pro as the swarm joystick (in progress)
-It replaces the Taranis X9D + `readController.py` with a **dedicated spare RC Pro that is never
+### 3. `rc-joystick/` — a DJI RC Pro as the swarm joystick
+It replaced the Taranis X9D + `readController.py` (retired 2026-11-30: both launchers start
+`rcjoy bridge`, never `readController.py`) with a **dedicated spare RC Pro that is never
 linked to an aircraft**. An app on the RC streams its sticks, dials and buttons over the RC's
 Ethernet (UDP :5070, the RC is the server): sticks and dials from the RC's built-in gamepad
 (~70 Hz), everything else, plus the sticks' fallback, from MSDK. `rcjoy bridge` re-emits
@@ -718,11 +730,12 @@ MSDK 5.3.0 RC key inventory: `rc-joystick/README.md`.
   - The APK was audited against lis-swarm-app's (`DEBUGGING.md` §7): native `DT_NEEDED`,
     SDK dex classes, assets, merged manifest, dependency versions and resource shadowing all
     match. The theme is AppCompat like lis-swarm-app's; keep it so.
-  - The launchers have no `-Controller` switch yet.
+  - `dji-flocking.ps1` starts `rcjoy bridge --profile flocking` and `dji-joystick.ps1`
+    `--profile joystick`, in `rc-joystick/pc` with plain `python` (no conda env). `-RcIP`
+    (config key `RcIP`) passes `--rc`. The bench checks the pane's command, profile and port.
 - The bridge **sends only while the RC is fresh and usable**. `aircraft_linked` blocks it: a
   linked RC's sticks would also be flying that aircraft. It never pads a gap with neutral packets,
-  so a dead RC reaches the swarm's [dropout failsafe](#critical-gotchas) exactly like an unplugged
-  Taranis; the Unity sim's `UDPReceiverManager` neutralises the sticks after 0.5 s of silence.
+  so a dead RC reaches the swarm's [dropout failsafe](#critical-gotchas) as a lost joystick; the Unity sim's `UDPReceiverManager` neutralises the sticks after 0.5 s of silence.
   Output is ≤ 20 Hz, the consumers' rate. A sim older than 2026-10-23 reads one datagram per
   frame, so any frame slower than the sender queued packets in the socket buffer (64 KB, ~22 s
   of input) and the swarm flew them late, in order. The sim now reads everything queued and keeps
@@ -996,7 +1009,7 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   speed under ~0.2 m/s). A velocity command shows in telemetry about 0.56 s after the
   control tick, then lags 0.25 s more (15 flights, 2026-07/08). To derive velocity from GPS
   fixes, divide by the 0.2 s sample period, never by the arrival interval, which jitters
-  (+19 % bias; `response_monitor.py` still does, see TODO.md). Root cause of the 5 Hz is
+  (+19 % bias; `response_monitor.sample_span` does this). Root cause of the 5 Hz is
   app-side: `DroneSwarmStreamData.getTelemetryData()` runs once per video frame but fires
   *async* `KeyManager.getValue()` reads and immediately publishes the previous cached
   values, so freshness is capped by the DJI SDK key-update rate, not the sampling loop
@@ -1125,8 +1138,8 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   `MAX_ALT_M` (30 m) is now a `--max-alt` / `MaxAlt` setting because a wall needs roughly
   `(N-1)·d_ref` of vertical room — check the site's legal ceiling before raising it.
 - **Joystick arm gate:** swarming Start refuses to arm unless a fresh joystick packet
-  arrived on :5055 inside the receiver's staleness window (readController.py running +
-  controller connected). The GUI mirrors it via `meta["joystick"]`: Start greys out and a
+  arrived on :5055 inside the receiver's staleness window (the `rcjoy bridge` pane running +
+  LIS_CONTROLLER streaming on the joystick RC). The GUI mirrors it via `meta["joystick"]`: Start greys out and a
   NO JOYSTICK banner chip shows. Stop / 'q' still work with no joystick; `--dry-run`
   skips the gate. **A joystick lost while armed** (`udp_joystick_receiver.JoystickWatchdog`):
   the swarm flies **neutral sticks** — velocity and climb zeroed, yaw on pure heading-hold,
@@ -1300,9 +1313,10 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
   a script, change a CLI flag/default, or change how a script is invoked, update the matching
   launcher(s) in the same change** — otherwise the operator's normal launch path silently
   breaks even though the script "works" when run directly. The flocking/joystick launchers
-  also spawn `readController.py` (the UDP joystick source on :5055) from an *external* repo
-  (`vr_swarm_simulation/Assets/Scripts/Control`) under conda env `stitching` — those paths and
-  the env name are hard-coded near the top of the `.ps1` files; flag them if they need editing.
+  also spawn `python -m rcjoy bridge` (the UDP joystick source on :5055) in `rc-joystick/pc`,
+  with `--profile flocking` / `--profile joystick`: the profile decides what `angular.x`
+  carries (spacing / gimbal). `readController.py` (Taranis, sim repo) is retired; do not add
+  it back.
 - **Every MSDK app must ship `assets/sdkclasses.bangcle`, or it dies on launch.** MSDK 5.3.0's
   protected classes are that file: 2,328,116 bytes, inside the aircraft AAR's `classes.jar`.
   `Helper.install()` loads it before anything else runs, so an APK without it crashes on open
@@ -1336,14 +1350,14 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
 
 > **Do not skip these when editing the Python scripts.** The day-to-day way the operator
 > runs the system is the PowerShell launchers in `AOS server/`, **not** bare `python …`
-> commands. Each launcher hard-codes the command line, the working directories, and the
-> conda env, and opens the panes in Windows Terminal (`wt.exe`). The raw `python …` lines
+> commands. Each launcher hard-codes the command line and the working directories, and
+> opens the panes in Windows Terminal (`wt.exe`). The raw `python …` lines
 > in the sections below are what the launchers run under the hood / for debugging.
 
 | Launcher | Starts | Params → script flags |
 | --- | --- | --- |
-| `.\dji-joystick.ps1` | `joystick_controller.py` + `readController.py` | `-Slow`→`--slow`, `-PrintArgs` (see below) |
-| `.\dji-flocking.ps1` | `swarm_flocking.py` + `readController.py` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-DShield`→`--d-shield` / `-NeighbourGap`→`--neighbour-gap` / `-NeighbourDecel`→`--neighbour-decel` (the [stick shields](#critical-gotchas): obstacle/geofence range [m], neighbour gap [m] and braking budget [m/s²], 0 m = that shield off; config keys `DShield`/`NeighbourGap`/`NeighbourDecel`), `-EllipseMaxExcess`→`--ellipse-max-excess` / `-EllipseCap`→`--ellipse-cap` (compact obstacles avoided as [ellipses](#critical-gotchas): the farthest one may stand past its footprint [m, 0 = footprints only] and its max aspect [1–2]; config keys `EllipseMaxExcess`/`EllipseCap`), `-C2Beta`→`--c2-beta` / `-MaxObs`→`--max-obs` / `-CDamp`→`--c-damp` / `-DDamp`→`--d-damp` / `-CCore`→`--c-core` / `-SlideHeadOn`→`--slide-head-on` / `-LookGapShift`→`--look-gap-shift` (the [terms ported from the sim](#critical-gotchas): obstacle damping [0–1] and force ceiling [m/s], the close-range damper's gain [0–0.5] and range [m], the hollow core's gain, the slide's head-on fraction [0–1.5] and the hull heading's gap fill [deg]; each is off at 0; config keys of the same names), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-PrintArgs` (print the pane command lines, after the config merge and validation, as one `PRINTARGS_JSON:` line and open nothing; the bench reads it), `-Config`→alternate config path |
+| `.\dji-joystick.ps1` | `joystick_controller.py` + `rcjoy bridge --profile joystick` + `swarm_gui.py` (its Start/Stop is how VS is armed) | `-Slow`→`--slow`, `-RcIP`→`rcjoy bridge --rc`, `-HttpPort`→`swarm_gui.py --http-port`, `-PrintArgs` (see below) |
+| `.\dji-flocking.ps1` | `swarm_flocking.py` + `rcjoy bridge --profile flocking` + `swarm_gui.py` | reads **`flocking.config.psd1`** for defaults; CLI flags override it. `-Drones`→`--drones`, `-Slow`→`--slow`, `-GimbalPitch`→`--gimbal-pitch`, `-ConvexHull`→`--heading convexhull`, `-PointInwards`→`--point-inwards`, `-DemoStitch`→`--heading demostitch` / `-StitchOffset`→`--stitch-offset` (demostitch fan offset deg/rank, config key `StitchOffset`), `-Cvm`→`--c-vm`, `-R0`→`--r0`, `-Scale`→`--scale`, `-NoGui`→`--no-gui` (also drops the GUI pane), `-ImageStream`→`--image-stream` (in-process stitcher feed; **no** separate image_stream.py pane), `-DroneIPs`→`--drone-ips` (explicit RC IPs in drone-id order, needs ≥ Drones entries, extras ignored; **empty config `@()` = auto-discover from the running server**, `-DroneIPs server` = force legacy server path), `-NoIdentityCheck`→`--no-identity-check` (skip the command↔telemetry identity probe; config key `IdentityCheck`), `-MinSeparation`→`--min-separation` (auto-STOP distance, m; config key `MinSeparation`), `-DObs`→`--d-obs` / `-R0Obs`→`--r0-obs` / `-CObs`→`--c-obs` (virtual-obstacle/geofence repulsion cutoff, detection radius [physical m] and gain; config keys `DObs`/`R0Obs`/`CObs`; the shapes themselves are drawn in the GUI and persist in `shapes.json`), `-DShield`→`--d-shield` / `-NeighbourGap`→`--neighbour-gap` / `-NeighbourDecel`→`--neighbour-decel` (the [stick shields](#critical-gotchas): obstacle/geofence range [m], neighbour gap [m] and braking budget [m/s²], 0 m = that shield off; config keys `DShield`/`NeighbourGap`/`NeighbourDecel`), `-EllipseMaxExcess`→`--ellipse-max-excess` / `-EllipseCap`→`--ellipse-cap` (compact obstacles avoided as [ellipses](#critical-gotchas): the farthest one may stand past its footprint [m, 0 = footprints only] and its max aspect [1–2]; config keys `EllipseMaxExcess`/`EllipseCap`), `-C2Beta`→`--c2-beta` / `-MaxObs`→`--max-obs` / `-CDamp`→`--c-damp` / `-DDamp`→`--d-damp` / `-CCore`→`--c-core` / `-SlideHeadOn`→`--slide-head-on` / `-LookGapShift`→`--look-gap-shift` (the [terms ported from the sim](#critical-gotchas): obstacle damping [0–1] and force ceiling [m/s], the close-range damper's gain [0–0.5] and range [m], the hollow core's gain, the slide's head-on fraction [0–1.5] and the hull heading's gap fill [deg]; each is off at 0; config keys of the same names), `-AirlinkBands`→`--airlink-bands` / `-AirlinkBandwidth`→`--airlink-bandwidth` / `-VideoMode`→`--video-mode` (per-drone RF band + channel bandwidth in MHz `40\|20\|10\|5` + camera-stream cap, sent to each RC as an `AIRLINK:` one-shot at startup; config keys `AirlinkBands`/`AirlinkBandwidth`/`VideoMode`; empty = send nothing, which leaves whatever was last applied — **not** a reset, see the [AirLink gotcha](#critical-gotchas)), `-NoLinkScan`→`--no-link-scan` (skip the read-only pre-flight link/interference scan; config key `LinkScan`), `-AirlinkMode auto\|manual`→`--airlink-mode` (channel-selection mode; `manual` is the only way `-AirlinkBandwidth` sticks but freezes the channel, `auto` restores DJI's adaptation and is the way back out; config key `AirlinkMode`), `-RecordingDir`→`--recording-dir` / `-RecordMaxSeconds`→`--record-max-s` (root folder and per-clip duration cap for the GUI's **Record clip** button — per-drone 1080p MP4 + frame index + the flight-data CSVs for that window; config keys `RecordingDir`/`RecordMaxSeconds`; separate from `--log-dir` and gitignored), `-PlaneMode`→`--plane-mode` / `-PlaneGain`→`--plane-gain` / `-PlaneLeash`→`--plane-leash` / `-MaxAlt`→`--max-alt` (vertical-plane "wall" swarming seed, its restoring gain [m/s per m of out-of-plane offset] and vertical leash, plus the ceiling every commanded altitude is clamped to; config keys `PlaneMode`/`PlaneGain`/`PlaneLeash`/`MaxAlt`; the toggle and gain are live in the GUI — this only seeds them), `-HttpPort`→`swarm_gui.py --http-port`, `-Offline`→`swarm_gui.py --offline` (the GUI pane's obstacle map / Pick building use cached geodata only; config key `GeodataOffline`), `-RcIP`→`rcjoy bridge --rc` (the joystick RC's IPv4 address; empty = the bridge finds it, and it remembers the last RC; config key `RcIP`), `-PrintArgs` (print the pane command lines, after the config merge and validation, as one `PRINTARGS_JSON:` line and open nothing; the bench reads it), `-Config`→alternate config path |
 | `.\dji-gui.ps1` | `swarm_gui.py` only | `-HttpPort`→`--http-port`, `-Lan`→`--http-host 0.0.0.0`, `-Offline`→`--offline` (no outbound geodata requests at all: swisstopo LiDAR/terrain, cadastral survey, OSM; the obstacle map and Pick building use only `geodata_cache\`; map tiles are fetched by the browser and are unaffected), `-NoBuildingLookup` (older alias of `-Offline`), `-GeodataCache`→`--geodata-cache`. Run this alone at the office to **prepare a site** (draw the geofence or pan over it) so the field can run `-Offline`. `-PrintArgs` as above |
 | `.\dji-bench.ps1` | `preflight_bench.py` in **this** terminal (no panes) | `-Hardware`→`--hardware`, `-Android`→`--android`, `-Only`/`-Skip`→`--only`/`--skip`, `-Drones`→`--drones`, `-Keep`→`--keep`, `-List`→`--list`. See [Pre-flight bench](#pre-flight-bench-preflight_benchpy) |
 
@@ -1356,9 +1370,8 @@ config keys and the launcher's arg-forwarding in sync with `swarm_flocking.py`'s
 
 **If you change a script's CLI flags, defaults, filename, or how it's invoked, update the
 matching launcher in the same change** (see the [critical gotcha](#critical-gotchas)). Note
-`dji-joystick.ps1`/`dji-flocking.ps1` also launch `readController.py` — the UDP joystick
-source on :5055 — from an **external** repo (`vr_swarm_simulation/Assets/Scripts/Control`)
-under conda env `stitching`; those paths/env are hard-coded near the top of each `.ps1`.
+`dji-joystick.ps1`/`dji-flocking.ps1` also launch `python -m rcjoy bridge` — the UDP joystick
+source on :5055 — from `rc-joystick/pc` in this repo (stdlib Python, no conda env).
 
 ### C++ `ds_wrapper` (Python module) and `DroneSwarmServer.exe`
 Windows + Visual Studio 2022 (MFC, C++/CLI) only. Full toolchain (CUDA, FFmpeg 7.0.1 w/
@@ -1400,7 +1413,7 @@ with one PASS / WARN / SKIP / FAIL table and `BENCH PASSED` or `BENCH FAILED` (e
 
 | Tier | Flag | Covers |
 | --- | --- | --- |
-| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; the swarm law in closed loop on a fleet model with the measured delays (`bench/law_replica.py`); four simulated flights |
+| default | — | interpreter and libraries; every `.py` compiles under 3.7; flight-path imports; every `.ps1` parses (and no non-ASCII string literals in BOM-less files); each launcher's real command line, **with `flocking.config.psd1`**, against the script's flags and validation, and its joystick pane (`rcjoy bridge`: profile, flags, port), its "omit when default" literals and duplicated bounds, and unknown config keys; every command Python sends vs `SwarmActivity.onCommandReceived`, `AIRLINK:` keys, diag prefixes, topics (incl. `DroneSwarmServer`'s); the GUI page's script (`node --check`) and every action/route page → `swarm_gui.py` → `swarm_flocking.py`; the Unity wire layout (sim repo); every module self-check; `bench/unit_checks.py`; the swarm law in closed loop on a fleet model with the measured delays (`bench/law_replica.py`); four simulated flights |
 | hardware | `--hardware` | **read-only**, drones on the ground, elevated, no controller running: the wrapper answers, per-slot telemetry is fresh/finite/has GPS, VS is off, video arrives; RC discovery, each broker, `LINK:` diagnostics, the link scan, the identity probe. It can only send `LINKDIAG` and `IDCHECK:` (a guard raises on anything else) |
 | android | `--android` | compiles both apps with Gradle (slow; Android Studio's JBR as `JAVA_HOME`) |
 
@@ -1459,7 +1472,9 @@ hovering drone never looks like a frozen feed.
   operator's config (`Slow` 1.0, `MaxAlt` 100) never reaches either, so `sitl_flight` cannot.
   Then the vertical-plane wall is held against the ceiling with full climb: its setpoints
   must keep more than 60 % of their spread.
-- `sitl_joystick`: `joystick_controller.py`: VS toggle, stick response, the s2 LAND edge.
+- `sitl_joystick`: `joystick_controller.py`: GUI Start refused with no joystick, `s1` (sent
+  latched, +1 then ±1, as the bridge does) never arms, GUI Start (altitude seeded) / Stop /
+  toggle, stick response, the s2 LAND edge.
 
 Gotchas:
 - **Port 1883 on this PC belongs to a Mosquitto service** (another account), and Windows refuses
@@ -1499,7 +1514,7 @@ launches code the bench has not passed on (`preflight_bench.py --stamp-status`, 
 any check that passed only as WARN or SKIP).
 
 **Does the bench still catch what it should?** `python bench/mutants.py` (opt-in, ~2 h)
-plants 45 realistic faults one at a time in a scratch copy of the working tree (a wrong field
+plants 49 realistic faults one at a time in a scratch copy of the working tree (a wrong field
 index, a dropped force term, a failsafe step removed, the app's axis transpose reverted, a GUI
 button wired to the wrong action, ...) and runs the checks expected to catch each. Every one
 must be CAUGHT; a MISSED mutant is a fault class that would reach the field. Run it after
@@ -1514,7 +1529,10 @@ for the terms ported from the sim: the slide, the lone hull drone, the gap fill,
 the ceiling, each new setting reaching the law, the flock's members and the yaw stick's
 curve. N28 slipped through a second time (with the obstacle damping the drones stop more than
 2.0 m out without the shield) until the logged-stick check. The scratch copy now includes
-untracked files, because a new module is imported before it is added to git.
+untracked files, because a new module is imported before it is added to git. N46/N47
+(2026-11-30): `joystick_controller.py`'s `s1` arms VS again, or its Start ignores the
+no-joystick gate. N48/N49 (2026-11-30): the joystick pane runs the retired
+`readController.py`, or the wrong rcjoy profile.
 
 ### Browser GUI (`swarm_gui.py`)
 Runs in its **own** terminal (no admin, any Python ≥3.7) — it never touches `ds_wrapper`,

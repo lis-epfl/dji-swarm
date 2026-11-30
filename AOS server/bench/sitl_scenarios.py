@@ -41,7 +41,8 @@ limits    Bench-owned settings the operator's config may never exercise:
           --slow and the --max-alt ceiling, on the server command path, and
           a vertical-plane wall flown into that ceiling with the climb stick
           held (it must keep its shape).
-joystick  joystick_controller.py: VS toggle, stick response, the s2 LAND
+joystick  joystick_controller.py: GUI Start refused with no joystick, s1
+          never arms, GUI Start/Stop/toggle, stick response, the s2 LAND
           edge, and a clean shutdown.
 
 Exit codes and the RESULT line follow bench/common.py.
@@ -177,13 +178,17 @@ def wrap180(a):
 
 
 class Joystick(object):
-    """readController.py stand-in: JSON on UDP at 20 Hz while enabled."""
+    """rcjoy bridge stand-in (readController.py's JSON) on UDP at 20 Hz while
+    enabled. As the real sources do since 2026-07-06, s1 is a LATCHED toggle
+    (+1 or -1, +1 at start: the bridge's C1 flips it) and s2 a float dial in
+    [-0.999, 0.999]. A fake that stepped s1 0 -> 1 -> 0 hid
+    joystick_controller.py arming VS on the first packet."""
 
     def __init__(self, port):
         self.port = port
         self.enabled = False
         self.state = {"lx": 0.0, "ly": 0.0, "lz": 0.0, "ax": 1.0, "az": 0.0,
-                      "s1": 0, "s2": 0}
+                      "s1": 1, "s2": 0.0}
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._run = True
         threading.Thread(target=self._loop, daemon=True).start()
@@ -2292,10 +2297,22 @@ def scenario_limits(run_dir):
 
 # ----------------------------------------------------- scenario: joystick
 
+def gui_command(port, action):
+    """What swarm_gui.py's /command route forwards for a button press."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        msg = {"action": action}
+        if action == "start":
+            msg["shapes_sha"] = None
+        sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", port))
+    finally:
+        sock.close()
+
+
 def scenario_joystick(run_dir):
     rep = Report("sitl_joystick")
     rep.phase("boot")
-    p_joy, p_feed, p_ctl, p_stop = free_ports(4)
+    p_joy, p_feed, p_ctl, p_stop, p_cmd = free_ports(5)
     fleet = {"lat0": LAT0, "lon0": LON0,
              "drones": [{"n": 0.0, "e": 0.0, "alt": 6.0}],
              "control_port": p_ctl,
@@ -2306,6 +2323,7 @@ def scenario_joystick(run_dir):
         sys.executable, SITL_RUN, "joystick_controller", "--fleet",
         fleet_path, "--stop-port", str(p_stop), "--max-s", "90", "--",
         "--port", str(p_joy), "--gui-port", str(p_feed),
+        "--cmd-port", str(p_cmd),
         "--log-dir", os.path.join(run_dir, "flight_logs")],
         os.path.join(run_dir, "controller.log"))
     stub = StubCtl(p_ctl)
@@ -2315,15 +2333,50 @@ def scenario_joystick(run_dir):
                          "joystick_controller never started: %s"
                          % " | ".join(ctl.tail(8))):
             raise RuntimeError("no controller")
+        # Start with no joystick: refused, visibly (the GUI's chip + toast).
+        stub.call("mark", name="no joystick")
+        rep.phase("Start, no joystick")
+        rep.check(wait_until(lambda: feed.meta().get("joystick") is False,
+                             3.0), "the feed never said joystick: false")
+        gui_command(p_cmd, "start")
+        rep.check(wait_until(lambda: (feed.meta().get("start_refused") or {})
+                             .get("event") == "NO_JOYSTICK", 3.0),
+                  "Start with no joystick was not refused in the feed meta")
+        rep.check(not stub.events("ENABLE_VS"),
+                  "Start with no joystick sent ENABLE_VS")
+
+        # The switches never arm: s1 is +1 on the first packet, then toggles.
+        stub.call("mark", name="switches")
+        rep.phase("s1 does not arm")
         joy.enabled = True
-        time.sleep(0.5)
-        stub.call("mark", name="enable")
-        rep.phase("VS toggle")
-        joy.set(s1=1)
+        time.sleep(1.0)
+        joy.set(s1=-1)
         time.sleep(0.4)
-        joy.set(s1=0)
+        joy.set(s1=1)
+        time.sleep(0.6)
+        rep.check(not stub.events("ENABLE_VS"),
+                  "the joystick's s1 sent ENABLE_VS (only the GUI's Start may)")
+        rep.check(feed.meta().get("swarming") is False,
+                  "the feed reports VS on before any Start")
+
+        stub.call("mark", name="enable")
+        rep.phase("GUI Start")
+        gui_command(p_cmd, "start")
         rep.check(wait_until(lambda: stub.events("ENABLE_VS"), 2.0),
-                  "s1 rising edge did not send ENABLE_VS")
+                  "the GUI's Start did not send ENABLE_VS")
+        rep.check(wait_until(lambda: feed.meta().get("swarming") is True,
+                             2.0), "the feed does not report VS on")
+        rep.check("start_refused" not in feed.meta(),
+                  "the old refusal is still in the feed after Start")
+        time.sleep(0.5)
+        s = stub.state()[1]
+        # Seeded from telemetry (6 m) BEFORE ENABLE_VS, never the
+        # constructor's 0.00 ("descend to the ground").
+        rep.check(s["cmd"][3] is not None and s["cmd"][3] > 5.5,
+                  "the altitude command after Start is %r, expected ~6 m"
+                  % (s["cmd"][3],))
+        rep.check(s["alt"] > 5.5, "the aircraft descended to %.2f m on Start"
+                  % s["alt"])
         stub.call("mark", name="stick")
         rep.phase("stick")
         n0 = stub.state()[1]["n"]
@@ -2336,6 +2389,19 @@ def scenario_joystick(run_dir):
         joy.set(lx=0.0)
         rep.check(feed.count > 3 and "1" in (feed.last or {}).get("drones", {}),
                   "no GUI feed from joystick_controller")
+        stub.call("mark", name="stop")
+        rep.phase("GUI Stop")
+        gui_command(p_cmd, "stop")
+        rep.check(wait_until(lambda: stub.events("DISABLE_VS"), 2.0),
+                  "the GUI's Stop did not send DISABLE_VS")
+        rep.check(wait_until(lambda: feed.meta().get("swarming") is False,
+                             2.0), "the feed still reports VS on after Stop")
+        # Toggle re-arms (the GUI's /command also forwards "toggle").
+        stub.call("mark", name="toggle")
+        rep.phase("GUI toggle")
+        gui_command(p_cmd, "toggle")
+        rep.check(wait_until(lambda: stub.events("ENABLE_VS"), 2.0),
+                  "the GUI's toggle did not send ENABLE_VS")
         stub.call("mark", name="s2")
         rep.phase("s2 edge")
         joy.set(s2=0.999)
@@ -2375,7 +2441,7 @@ def scenario_joystick(run_dir):
         check_rates(rep, stats, floor=3.0)
     except (OSError, ValueError, IndexError) as e:
         rep.fail("no oracle file: %s" % e)
-    return rep.finish("joystick_controller: VS toggle, stick, LAND edge, "
+    return rep.finish("joystick_controller: GUI Start/Stop, s1 inert, stick, LAND edge, "
                       "shutdown OK")
 
 

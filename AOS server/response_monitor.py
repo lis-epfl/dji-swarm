@@ -50,6 +50,23 @@ DEFAULT_MIN_SEGMENTS = 6
 # Recompute at most this often per drone (the fit is cheap, but there is no
 # point re-fitting on every 20 Hz tick when fresh fixes arrive at ~5 Hz).
 DEFAULT_REFIT_S = 0.25
+# The aircraft samples GPS every 0.200 s, but the samples reach the PC with
+# jitter (p5 0.08 s, p95 0.31 s between arrivals). Dividing a displacement by
+# the ARRIVAL interval gave the velocity a +19 % bias and 65 % scatter, because
+# 1/dt is convex: an early sample reads fast more than a late one reads slow.
+# The displacement is always a whole number of sample periods, so divide by
+# that. On the 88 flight logs on file (8,000 one-second fits of healthy drones)
+# the median gain went from 1.11 to 0.95 and the IQR from 0.30 to 0.21.
+TELEM_SAMPLE_PERIOD_S = 0.2
+
+
+def sample_span(dt, period=TELEM_SAMPLE_PERIOD_S):
+    """The time a GPS displacement really spans: the arrival interval `dt` as a
+    whole number (>= 1) of aircraft sample periods. The step from one period to
+    two is at 1.75 periods (0.35 s), not 1.5: a late sample (interval up to
+    ~0.34 s) is far more common than a lost one (~1 %), and counting a late
+    sample as two periods halves that segment's velocity."""
+    return period * max(1, int(math.floor(dt / period + 0.25)))
 
 
 class ResponseMonitor:
@@ -139,8 +156,9 @@ class ResponseMonitor:
                     if cmd is not None:
                         cn, ce = cmd
                         if math.hypot(cn, ce) >= self.min_cmd_mps:
-                            vn = (cur[1] - prev[1]) / dt
-                            ve = (cur[2] - prev[2]) / dt
+                            span = sample_span(dt)
+                            vn = (cur[1] - prev[1]) / span
+                            ve = (cur[2] - prev[2]) / span
                             # resp * conj(cmd), complex n + 1j*e
                             num_re += vn * cn + ve * ce
                             num_im += ve * cn - vn * ce
@@ -168,12 +186,19 @@ class ResponseMonitor:
         return best[1], best[2]
 
 
-def _simulate(rot_deg, gain, cmd=(1.0, 0.0), seconds=6.0, stop_cmds_at=None):
+def _simulate(rot_deg, gain, cmd=(1.0, 0.0), seconds=6.0, stop_cmds_at=None,
+              jitter=0.0, seed=1):
     """Fly one synthetic drone that executes its commands rotated by rot_deg
     (compass sense) and scaled by gain, DEFAULT_LAG_S late, with fresh GPS at
     5 Hz and byte-identical repeats in between (as the real feed does).
+    With `jitter` > 0 each fresh fix ARRIVES 0.15 s + N(0, jitter) after it
+    was sampled, in arrival order, as the real feed does.
     Returns (monitor, now) after `seconds`."""
+    import random
     from olfati_saber import EARTH_M_PER_DEG
+    if jitter > 0.0:
+        rng = random.Random(seed)
+        arrivals = []
     mon = ResponseMonitor()
     lat0, lon0 = 46.5191, 6.5668
     m_per_deg_lon = EARTH_M_PER_DEG * math.cos(math.radians(lat0))
@@ -194,9 +219,17 @@ def _simulate(rot_deg, gain, cmd=(1.0, 0.0), seconds=6.0, stop_cmds_at=None):
         if k % 4 == 0:                       # fresh fix at 5 Hz
             lat = lat0 + n / EARTH_M_PER_DEG
             lon = lon0 + e / m_per_deg_lon
-        mon.note_fix(1, t, lat, lon)         # repeats in between are dropped
+            if jitter > 0.0:
+                delay = max(0.0, 0.15 + rng.gauss(0.0, jitter))
+                arrivals.append((t + delay, lat, lon))
+        if jitter <= 0.0:
+            mon.note_fix(1, t, lat, lon)     # repeats in between are dropped
         t += dt
         k += 1
+    if jitter > 0.0:
+        for t_arr, a, b in sorted(arrivals):
+            if t_arr <= t:
+                mon.note_fix(1, t_arr, a, b)
     return mon, t
 
 
@@ -214,6 +247,21 @@ def _selftest():
         assert abs(err) < 3.0, (rot, got_rot)
         assert abs(got_gain - gain) < 0.05, (gain, got_gain)
         assert n_seg >= DEFAULT_MIN_SEGMENTS, n_seg
+
+    # Arrival jitter (the real feed's sigma ~0.05 s): the gain must stay
+    # unbiased. Dividing by the arrival interval read it ~10-20 % high here.
+    assert sample_span(0.08) == sample_span(0.34) == 0.2
+    assert abs(sample_span(0.36) - 0.4) < 1e-9 and sample_span(0.0) == 0.2
+    assert abs(sample_span(0.56) - 0.6) < 1e-9
+    gains = []
+    for seed in range(1, 9):
+        mon, now = _simulate(0.0, 1.0, jitter=0.05, seed=seed)
+        fit = mon.fit(1, now)
+        assert fit is not None, seed
+        assert abs(fit[0]) < 5.0, (seed, fit)
+        gains.append(fit[1])
+    mean_gain = sum(gains) / len(gains)
+    assert abs(mean_gain - 1.0) < 0.04, gains
 
     # The command direction must not matter: east commands, rotated +90,
     # fly south.

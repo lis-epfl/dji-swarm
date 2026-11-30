@@ -99,7 +99,7 @@ def registry():
         Check("sitl_joystick", "default", 120,
               [PY, os.path.join(BENCH, "sitl_scenarios.py"), "joystick",
                "--run-dir", "{scratch}"], AOS,
-              "joystick_controller.py: VS toggle, stick, LAND edge, shutdown"),
+              "joystick_controller.py: GUI Start/Stop, s1 inert, stick, LAND edge, shutdown"),
         _selfcheck("rcjoy", "-m", [], "rc-joystick PC bridge self-test",
                    timeout=120, cwd=rc_pc)._replace(
             argv=[PY, "-m", "rcjoy", "selftest"]),

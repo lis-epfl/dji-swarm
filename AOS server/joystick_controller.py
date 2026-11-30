@@ -13,13 +13,16 @@ Telemetry comes back via:
     -> SharedMem -> ds_wrapper.getImageAndTelemetryData()
 
 Usage:
-    python joystick_controller.py              # UDP joystick mode (default)
+    python joystick_controller.py              # UDP joystick mode (default);
+                                               # VS on/off = the GUI's Start/Stop
     python joystick_controller.py --slow       # slow test mode (30% speed)
     python joystick_controller.py --slow 0.5   # slow test mode at 50% speed
     python joystick_controller.py --cli        # fallback keyboard CLI
 
-Joystick input comes from readController.py over UDP :5055 (see
-udp_joystick_receiver.py). The drone-side VS timer in SwarmActivity runs yaw in
+Joystick input comes from the RC Pro bridge (`rcjoy bridge --profile joystick`,
+readController.py's JSON) over UDP :5055 (see udp_joystick_receiver.py). In UDP mode VS is enabled and
+disabled ONLY by the browser GUI's Start/Stop buttons (swarm_gui.py forwards
+them on UDP :5098, as for swarm_flocking.py); see GuiArmListener. The drone-side VS timer in SwarmActivity runs yaw in
 angular-velocity (rate) mode and altitude in absolute-position mode; the UDP
 loop keeps an absolute target heading (for the heading-hold) but emits a yaw
 RATE, and integrates the vertical-rate stick into an absolute altitude target.
@@ -39,7 +42,10 @@ Telemetry format (from getImageAndTelemetryData, after image bytes):
 """
 
 import argparse
+import json
 import math
+import queue
+import socket
 import time
 import threading
 from collections import deque
@@ -53,6 +59,12 @@ from swarm_telemetry_feed import (
     DEFAULT_GUI_PORT,
 )
 
+
+# The GUI's command channel (swarm_gui.py --cmd-port forwards Start/Stop here).
+# The same port as swarm_flocking.py's, because the GUI has one target: only one
+# of the two controllers runs at a time.
+DEFAULT_CMD_HOST = "127.0.0.1"
+DEFAULT_CMD_PORT = 5098
 
 # Image data is 1920*1080*1.5 = 3,110,400 bytes (YUV), telemetry starts at offset 3,110,408
 TELEMETRY_OFFSET = 3110408
@@ -738,8 +750,91 @@ def interactive_mode(controller):
             print("Unknown command. Type 'quit' to exit.")
 
 
-def udp_joystick_mode(controller, receiver, speed_scale=1.0):
-    """Drive the drone from UDP joystick data sent by readController.py.
+class GuiArmListener(object):
+    """The browser GUI's Start/Stop for the single-drone controller.
+
+    swarm_gui.py forwards its buttons as JSON datagrams ({"action": "start",
+    "stop" or "toggle", ...}) to UDP :5098. This thread only queues the
+    action; udp_joystick_mode() applies it on its own thread, so every wrapper
+    call stays on the control loop. Every other action (gimbal slider, heading
+    mode, shapes hints, ...) belongs to swarm_flocking.py and is ignored.
+
+    Why the GUI and not the joystick's s1 switch: since 2026-07-06 s1 is a
+    LATCHED toggle (+1/-1, starting at +1; the rcjoy bridge flips it with C1,
+    which is also the Unity panorama toggle). Read as a push button it sent
+    ENABLE_VS on the first packet with no operator action, and could never
+    disable VS again. swarm_flocking.py dropped switch arming for a similar
+    reason (a phantom edge on 2026-07-09).
+    """
+
+    ACTIONS = ("start", "stop", "toggle")
+
+    def __init__(self, host=DEFAULT_CMD_HOST, port=DEFAULT_CMD_PORT):
+        self.host = host
+        self.port = int(port)
+        self._q = queue.Queue()
+        self._sock = None
+        self._running = False
+
+    def start(self):
+        """Bind and start the thread. False (and a warning) if the port is
+        taken, e.g. by a swarm_flocking.py that is still running."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind((self.host, self.port))
+        except OSError as e:
+            sock.close()
+            print(f"WARNING: GUI command port {self.host}:{self.port} is not "
+                  f"free ({e}) - the GUI's Start/Stop will NOT reach this "
+                  f"controller, so VS cannot be enabled. Is another "
+                  f"controller running?")
+            return False
+        sock.settimeout(0.5)
+        self._sock = sock
+        self._running = True
+        threading.Thread(target=self._loop, daemon=True,
+                         name="GuiArmListener").start()
+        print(f"GUI command listener on {self.host}:{self.port} "
+              f"(Start = ENABLE_VS, Stop = DISABLE_VS)")
+        return True
+
+    def _loop(self):
+        while self._running:
+            try:
+                data, _ = self._sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(data.decode("utf-8"))
+                action = str(msg.get("action") or "").lower()
+            except (ValueError, AttributeError, UnicodeDecodeError):
+                continue
+            if action in self.ACTIONS:
+                self._q.put(action)
+
+    def poll(self):
+        """Every action queued since the last call, oldest first."""
+        out = []
+        while True:
+            try:
+                out.append(self._q.get_nowait())
+            except queue.Empty:
+                return out
+
+    def stop(self):
+        self._running = False
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+
+def udp_joystick_mode(controller, receiver, speed_scale=1.0, arm=None,
+                      ui=None):
+    """Drive the drone from UDP joystick data sent by the RC Pro bridge.
 
     Stick → drone mapping:
       linear.x  -> pitch  (forward velocity, m/s)
@@ -747,15 +842,26 @@ def udp_joystick_mode(controller, receiver, speed_scale=1.0):
       linear.z  -> climb  (integrated into target altitude, m)
       angular.z -> yaw    (integrated into target heading, deg)
       angular.x -> gimbal pitch (axis is centered around 1.0)
-      switch s1 -> toggle ENABLE_VS / DISABLE_VS  (rising edge)
+      switch s1 -> nothing (a latched toggle since 2026-07-06; see
+                   GuiArmListener)
       switch s2 -> LAND                            (rising edge)
+
+    VS is enabled and disabled by the GUI's Start/Stop (`arm`, a
+    GuiArmListener). Start is refused without a fresh joystick packet, as in
+    swarm_flocking.py. `ui` is a dict this loop keeps current for the GUI
+    feed: "swarming" (VS on), "joystick" (a fresh packet), "start_refused".
 
     speed_scale (--slow) uniformly multiplies the commanded velocity, yaw rate
     and climb rate so the drone moves slowly for testing/tuning. 1.0 = full speed.
     """
+    if ui is None:
+        ui = {}
     print("\n--- UDP Joystick Mode ---")
-    print("Listening for readController.py on :5055")
-    print("  s1: toggle VS    s2: LAND    Ctrl+C: stop and disable VS")
+    print("Listening for the RC Pro bridge (rcjoy bridge --profile joystick) on :5055")
+    print("  GUI Start: enable VS    GUI Stop: disable VS    s2: LAND    "
+          "Ctrl+C: stop and disable VS")
+    if arm is None:
+        print("  WARNING: no GUI command listener - VS cannot be enabled")
     if speed_scale != 1.0:
         print(f"  SLOW TEST MODE: all velocities/rates scaled to {speed_scale:.0%}")
     print()
@@ -765,7 +871,6 @@ def udp_joystick_mode(controller, receiver, speed_scale=1.0):
     smooth_pitch = 0.0
     smooth_roll  = 0.0
     smooth_gimbal_pitch = GIMBAL_PITCH_MIN
-    last_s1 = 0
     last_s2 = 0
     last_t = time.time()
     vs_local = False
@@ -777,29 +882,50 @@ def udp_joystick_mode(controller, receiver, speed_scale=1.0):
         last_t = now
 
         state = receiver.get_state()
-        if state is None:
-            # No fresh joystick data: hold last command, don't keep integrating
-            time.sleep(0.05)
-            continue
+        ui["joystick"] = state is not None
 
-        # s1: toggle VS on rising edge. On enable, snapshot current heading/alt
-        # so the drone doesn't snap to (north, ground).
-        if state.s1 == 1 and last_s1 == 0:
-            if vs_local:
-                controller.disable_vs()
-                vs_local = False
-                print("[s1] DISABLE_VS")
-            else:
+        # GUI Start/Stop. Handled before the no-joystick branch so that Stop
+        # always works, also with the joystick gone.
+        for action in (arm.poll() if arm is not None else ()):
+            if action == "toggle":
+                action = "stop" if vs_local else "start"
+            if action == "stop":
+                if vs_local:
+                    controller.set_velocity(0.0, 0.0, 0.0, target_alt)
+                    controller.disable_vs()
+                    vs_local = False
+                    print("[gui] STOP: DISABLE_VS")
+            elif not vs_local:
+                if state is None:
+                    why = ("no joystick input: start the joystick bridge, "
+                           "then press Start again")
+                    ui["start_refused"] = {"reason": why,
+                                           "event": "NO_JOYSTICK",
+                                           "t": time.time()}
+                    print(f"[gui] START refused: {why}")
+                    continue
+                # Snapshot the current heading/alt so the drone doesn't snap
+                # to (north, ground), and seed the command with that altitude
+                # BEFORE ENABLE_VS: the constructor's throttle is 0.00, which
+                # in POSITION mode means "descend to the ground".
                 t = controller.telemetry
                 if t:
                     target_yaw = _normalize_heading_180(t.get('heading', 0.0))
                     target_alt = max(t.get('alt', INITIAL_ALT_M), INITIAL_ALT_M)
                 else:
                     target_alt = INITIAL_ALT_M
+                smooth_pitch = smooth_roll = 0.0
+                controller.set_velocity(0.0, 0.0, 0.0, target_alt)
                 controller.enable_vs()
                 vs_local = True
-                print(f"[s1] ENABLE_VS  start heading={target_yaw:+.1f}°  alt={target_alt:.1f} m")
-        last_s1 = state.s1
+                ui.pop("start_refused", None)
+                print(f"[gui] START: ENABLE_VS  start heading={target_yaw:+.1f}°  alt={target_alt:.1f} m")
+        ui["swarming"] = vs_local
+
+        if state is None:
+            # No fresh joystick data: hold last command, don't keep integrating
+            time.sleep(0.05)
+            continue
 
         # s2: emergency LAND on rising edge
         if state.s2 == 1 and last_s2 == 0:
@@ -865,6 +991,11 @@ def main():
                     help=f"GUI telemetry UDP host (default {DEFAULT_GUI_HOST})")
     ap.add_argument("--gui-port", type=int, default=DEFAULT_GUI_PORT,
                     help=f"GUI telemetry UDP port (default {DEFAULT_GUI_PORT})")
+    ap.add_argument("--cmd-host", default=DEFAULT_CMD_HOST,
+                    help=f"UDP host for the GUI's Start/Stop (default {DEFAULT_CMD_HOST})")
+    ap.add_argument("--cmd-port", type=int, default=DEFAULT_CMD_PORT,
+                    help=f"UDP port for the GUI's Start/Stop (default "
+                         f"{DEFAULT_CMD_PORT}; swarm_gui.py --cmd-port must match)")
     ap.add_argument("--no-log", action="store_true",
                     help="Disable background flight-data logging to flight_logs/")
     ap.add_argument("--log-dir", default="flight_logs",
@@ -903,12 +1034,22 @@ def main():
         receiver.start()
         print(f"UDP joystick receiver listening on :{args.port}")
 
+    # The GUI's Start/Stop (UDP mode only; --cli has its own enable/disable).
+    # Listening does not depend on --no-gui: the feed only reports the state.
+    arm = None
+    ui = {"swarming": False}
+    if not args.cli:
+        arm = GuiArmListener(args.cmd_host, args.cmd_port)
+        if not arm.start():
+            arm = None
+
     gui_feed = None
     if not args.no_gui:
         gui_feed = TelemetryFeedPublisher(
             source=lambda: {drone.drone_id: drone.telemetry},
             stats_source=lambda: {drone.drone_id: {
                 "send_hz": drone.send_hz(), "recv_hz": drone.recv_hz()}},
+            meta_source=(None if args.cli else lambda: dict(ui)),
             host=args.gui_host, port=args.gui_port)
         gui_feed.start()
         print(f"GUI telemetry feed -> {args.gui_host}:{args.gui_port} "
@@ -918,7 +1059,8 @@ def main():
         if args.cli:
             interactive_mode(drone)
         else:
-            udp_joystick_mode(drone, receiver, speed_scale=args.slow)
+            udp_joystick_mode(drone, receiver, speed_scale=args.slow,
+                              arm=arm, ui=ui)
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:
@@ -926,6 +1068,8 @@ def main():
             gui_feed.stop()
         if receiver is not None:
             receiver.stop()
+        if arm is not None:
+            arm.stop()
         drone.stop()
         if logger is not None:
             logger.close()

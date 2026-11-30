@@ -1,8 +1,11 @@
 # rc-joystick — a DJI RC Pro as the swarm joystick
 
-This replaces the Taranis X9D with a **dedicated spare DJI RC Pro that is never linked to an
-aircraft**. The **LIS_CONTROLLER** app (package `com.liscontroller`) on the RC streams its sticks,
-dials and buttons over the RC's Ethernet:
+This replaced the Taranis X9D with a **dedicated spare DJI RC Pro that is never linked to an
+aircraft**. Since 2026-11-30 it is the only joystick: `dji-flocking.ps1` and `dji-joystick.ps1`
+start `rcjoy bridge`, and `readController.py` is retired.
+
+The **LIS_CONTROLLER** app (package `com.liscontroller`) on the RC streams its sticks, dials and
+buttons over the RC's Ethernet:
 
 - the sticks and dials from the RC's **built-in gamepad** (~70 reports/s) while the app is in front;
 - the buttons, RC health and the aircraft interlock from **DJI MSDK**, which is also the sticks'
@@ -19,12 +22,12 @@ The folder imports nothing from `AOS server/` or `lis-swarm-app/`. The wire cont
 | Part | State |
 |---|---|
 | PC package `pc/rcjoy/` (client, bridge, monitor, fake RC) | **done**; `python -m rcjoy selftest` passes all 122 checks |
-| Swarm dropout failsafe (`AOS server/udp_joystick_receiver.JoystickWatchdog`) | **done**; it protects the Taranis path too |
+| Swarm dropout failsafe (`AOS server/udp_joystick_receiver.JoystickWatchdog`) | **done** |
 | Android app `android/` (LIS_CONTROLLER, App Key in the manifest) | **1.6** (2026-09-28): 1.5's stream on a new minimalist screen and icon (below). 1.5 ran on the RC Pro from 2026-09-25, over Ethernet from 2026-09-28: sticks and dials from the built-in gamepad at ~70 Hz, MSDK as witness and fallback, every axis cross-checked. History: 1.0 crashed on open ([DEBUGGING.md](android/DEBUGGING.md) §0); 1.1 showed a false AIRCRAFT LINKED and its liveness read was rejected (fixed in 1.2); 1.3 retried registration by itself; 1.4 found DJI's gate on the gamepad. The protocol code passed a PC-side JVM run against the real `RcJoystickClient`, gamepad path included. |
 | Ethernet (2026-09-28) | **passes**: 100 states/s, 0 lost, IP stable across a replug, back ~3 s after one. The PC gets **~60 fresh samples/s** in fast mode, capped by the RC's 60 Hz screen (below). Open: the gamepad's **slow mode** (below). |
 | Zero-code checks Z1–Z3, hardware checks S1–S6 (below) | S1–S4 answered on the bench, S5's unicast half on 2026-09-28; S5's broadcast discovery, S6's FC value and Z1–Z3 still to record |
 | Swarm software | [test procedure below](#testing-with-the-swarm-software): the simulator first, then AOS server |
-| Launcher switch `-Controller taranis\|rcpro` | not started |
+| Launchers (2026-11-30) | **done**: `dji-flocking.ps1` starts `rcjoy bridge --profile flocking`, `dji-joystick.ps1` `--profile joystick`; `-RcIP` (config key `RcIP`) passes `--rc`. No Taranis option: it is retired. The bench checks the pane's command, profile and port. Not yet flown |
 
 ## The Android app (`android/`)
 
@@ -219,8 +222,8 @@ python -m rcjoy fake-rc  [--pattern steps|sweep|still] [--input-hz 70] [--aircra
   - no aircraft link
   - all four sticks served
 
-  Silence looks like an unplugged Taranis, so the swarm's arm gate and its dropout failsafe
-  (neutral sticks for 3 s, then auto-STOP) act on the truth.
+  Silence is a lost joystick, so the swarm's arm gate and its dropout failsafe (neutral sticks
+  for 3 s, then auto-STOP) act on the truth.
 - **Mapping** (Mode 2, `--stick-mode` for 1/3):
   - Right stick: forward (up) and right.
   - Left stick: climb (`v·|v|`, as readController does) and yaw (right = clockwise).
@@ -266,7 +269,8 @@ it up. A `--rc` on this PC (a loopback fake RC) is never saved.
 
 It is plain Python ≥ 3.7, stdlib only, so it needs no conda env and no pygame. To launch it from
 another repo, run it with `rc-joystick\pc` as the working directory, or set `PYTHONPATH` to that
-folder. **Never run it alongside `readController.py`**: both would send to :5055.
+folder. **Never run two bridges (or a bridge and the sim's old `readController.py`) at once**:
+both would send to :5055.
 
 What the simulator does with each field (`vr_swarm_simulation`, `InputManager.cs` and
 `UDPReceiverManager.cs`):
@@ -360,8 +364,8 @@ Use the bridge's default profile (`python -m rcjoy bridge`), since `swarm_flocki
 1. With no controller running, run `python udp_joystick_receiver.py` in `AOS server/`. The same
    moves as in A must show on its printout. Then with `--profile joystick`: the **left** dial now
    drives `angular.x`, which `joystick_controller.py` reads as the gimbal.
-2. Run `swarm_flocking.py --dry-run` directly, not through `dji-flocking.ps1`, which would also
-   start `readController.py`. It needs DroneSwarmServer running and an elevated shell, plus
+2. Run `swarm_flocking.py --dry-run` directly, not through `dji-flocking.ps1`, which would start
+   a second bridge. It needs DroneSwarmServer running and an elevated shell, plus
    `dji-gui.ps1`. With the bridge streaming, the GUI shows no NO JOYSTICK chip: press Start. Pull
    the RC's Ethernet: `JOYSTICK_LOST`, then `JOYSTICK_LOST_STOP` about 3.8 s later. Repeat,
    plugging it back within 3 s: `back after …`, and no stop.
@@ -373,7 +377,7 @@ Do these with the spare RC Pro. Force-stop DJI Fly first, and turn Wi-Fi and Blu
 
 | # | Check | Pass | Result |
 |---|---|---|---|
-| Z1 | **RF emission while unlinked.** Use a spectrum analyser at 2.4/5.8 GHz. Or, during a hover flown with the Taranis, power the RC Pro on and off beside the RC cluster at least 3 times, 2 min each, and compare `link_sq/down/up` in `swarm_debug.csv` (only logged while swarming). | no measurable change | not run |
+| Z1 | **RF emission while unlinked.** Use a spectrum analyser at 2.4/5.8 GHz. The other method (power the RC Pro on and off beside the RC cluster during a swarming hover, at least 3 times, 2 min each, and compare `link_sq/down/up` in `swarm_debug.csv`) needed the Taranis to fly the hover, and the Taranis is retired: with the RC Pro off, the swarm has no joystick and auto-STOPs. | no measurable change | not run |
 | Z2 | **Idle.** Leave the RC on, unlinked and untouched for 20 min. | no alert, power-off or sleep | not run |
 | Z3 | **Pairing.** Power each non-fleet airframe near the RC one at a time. | none links | not run |
 | S1 | Registers once online, then again offline after a reboot | offline OK | **pass** (2026-09-25: `SDK registered` with Wi-Fi off) |

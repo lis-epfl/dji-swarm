@@ -164,7 +164,7 @@ advances a task. Don't delete finished items; tick them.
           0.24 s. Here the fixed 0.5 s timer applies (`heading_convexhull.py`).
         - Cohesion's `c` is 0 here and 0.258 in the sim, so a pair settles at
           d_ref + 2.58 m here (already noted in `d_ref_from_ax`).
-- [ ] `joystick_controller.py` enables virtual stick on the first joystick packet. Found
+- [x] `joystick_controller.py` enables virtual stick on the first joystick packet. Found
       2026-11-26 by the comparison with the sim; confirmed in the code, not on hardware.
       - Since 2026-07-06 `readController.py` sends `s1` as a latched toggle that is +1 or -1
         and starts at +1. The single-drone controller starts with `last_s1 = 0` and reads
@@ -174,24 +174,60 @@ advances a task. Don't delete finished items; tick them.
       - The bench misses it: its fake joystick steps `s1` 0, 1, 0, which no real source sends.
       - Decide how the single-drone path should arm, then fix it and make the bench's fake
         joystick send what `readController.py` sends.
+      - 2026-11-30: fixed, not yet flown. Decision (operator): no switch arming; the GUI's
+        Start/Stop arm the single drone, as for the swarm.
+        - `joystick_controller.py`: `s1` does nothing. `GuiArmListener` takes the GUI's
+          `start`/`stop`/`toggle` on UDP :5098 (`--cmd-host`/`--cmd-port`). Start is refused
+          without a fresh joystick packet (`meta.start_refused`, the GUI's chip and toast),
+          and seeds the altitude command before `ENABLE_VS`. The feed publishes
+          `meta.swarming` and `meta.joystick`, so the GUI's buttons and NO JOYSTICK chip work.
+        - `dji-joystick.ps1` now opens the GUI pane too (`-HttpPort`).
+        - Bench: the fake joystick sends `s1` +1 at start, then +-1. `sitl_joystick` checks
+          Start refused with no joystick, that `s1` never arms, GUI Start (altitude 6 m kept),
+          Stop and toggle. Mutants N46 (s1 arms again) and N47 (no joystick gate): both
+          caught. Checked by hand: the real `swarm_gui.py`'s Start/Stop/toggle reach the
+          listener. Full default tier on 2026-11-30: `32 PASS, 0 WARN, 0 SKIP, 0 FAIL in 201 s`, `BENCH PASSED`.
 - [ ] `s2` is a float gimbal dial since 2026-07-06, and `joystick_controller.py` still reads
       it as an integer LAND switch (`int(s2) == 1`). LAND is unreachable in normal use, and
       fires if the dial ever reports exactly 1.0 (the rcjoy bridge clamps to 0.999 for this
-      reason; the Taranis path has no clamp). Decide what `s2` should do here.
-- [ ] `response_monitor.py` divides each GPS displacement by the interval between ARRIVALS
+      reason; `readController.py` had no clamp). Decide what `s2` should do here.
+      - 2026-11-30, decision (operator): remove LAND from `s2` and land from the GUI, but
+        NOT yet. Automatic landing needs more thought, and should be designed together with
+        the automated takeoff and the initial positioning (see "Create synchronised
+        takeoff"). Until then `s2` stays a LAND edge.
+- [x] `response_monitor.py` divides each GPS displacement by the interval between ARRIVALS
       at the PC. The aircraft samples every 0.200 s but arrivals jitter (p5 0.08 s, p95
       0.31 s), which gives its velocity a +19 % bias and 65 % scatter. Dividing by 0.2 s
       gives 3-7 %. It affects the GUI's live rotation/gain read-out, not control.
       Found 2026-11-26 from the flight logs.
-- [ ] `clip_replay.py --check-unity` and `unity_stitch_meta.py` are behind the sim: its DJI
+      - 2026-11-30: fixed. `sample_span(dt)` rounds the arrival interval to whole 0.2 s
+        periods, with the step to two periods at 0.35 s (a late sample is much more common
+        than a lost one; rounding at 0.30 s read the gain 5 % low under jitter). On all 88
+        flight logs (8,000 one-second fits of healthy drones): median gain 1.11 -> 0.95,
+        IQR 0.30 -> 0.21. The self-check now flies with arrival jitter.
+- [x] `clip_replay.py --check-unity` and `unity_stitch_meta.py` are behind the sim: its DJI
       scene uses a third blend mode (Multiband = 2) since 2026-11-13 and wants the plane
       sweep on, so the check reports a mismatch against the committed scene. Replay only.
+      - 2026-11-30: fixed, not yet tried against a running scene. The check knows Multiband
+        and expects what `DJIScene.unity` has: Multiband, `planarPlaneSweep` and
+        `planarPoseRefine` on (the sim: "turn both estimators on for real drones"). The
+        "turn the sweep off" note now shows only while the standoff is typed by hand.
 - [ ] Python 3.7.9 on this PC fails at random under load (about 1 % of runs of a
       self-check: an access violation, `SystemError: unknown opcode`, or an impossible
       `TypeError`; each run passes when repeated; Python 3.10 showed none in 250 runs).
       The sim repo documents an i9-13900K instability (`docs/cpu_instability_13900k.md`).
       The flight controller runs on this interpreter. Find the cause before a long flight
       session. Found 2026-11-26.
+      - 2026-11-30: Python 3.10 crashes too. A pure-Python log evaluation (csv + arithmetic)
+        crashed 7 times in about 183 runs with Python 3.10 (`Windows fatal exception:
+        access violation` on a plain Python line, seen with `faulthandler`), and once
+        with Python 3.7 ("unknown opcode"). An interpreter bug does not explain that; the CPU instability is more
+        likely.
+- [ ] `joystick_controller.py` has no joystick watchdog. If the joystick feed stops while
+      VS is on, the loop skips its ticks and the send thread repeats the last velocity and
+      yaw rate. `swarm_flocking.py` flies neutral sticks, then stops
+      (`udp_joystick_receiver.JoystickWatchdog`). Use the same policy here, and add a
+      joystick-loss step to `sitl_joystick`. Found 2026-11-30, in the code.
 - [x] Reject non-finite telemetry. Found by the pre-flight bench on 2026-11-25
       (`sitl_flight`, "garbled telemetry"):
       - `parse_telemetry` accepts `NaN`, and one NaN lat/lon from one drone poisons the
@@ -323,6 +359,12 @@ advances a task. Don't delete finished items; tick them.
 - [ ] Run `.\dji-bench.ps1 -Hardware` with the fleet powered on the ground (elevated
       terminal, DroneSwarmServer up, no controller running); it has never met real RCs.
 - [ ] Test the interface (`swarm_gui.py`)
+- [ ] Test the RC Pro joystick with the swarm software before its first flight. Since
+      2026-11-30 it is the only joystick: both launchers start `rcjoy bridge` and the Taranis
+      (`readController.py`) is retired. Do part C of "Testing with the swarm software" in
+      `rc-joystick/README.md` (arm gate, `JOYSTICK_LOST`, `JOYSTICK_LOST_STOP`), then one
+      launch through `.\dji-flocking.ps1` with the drones on the ground. Before every
+      session, check that LIS_CONTROLLER reads GAMEPAD FAST.
 
 ## Stitching
 

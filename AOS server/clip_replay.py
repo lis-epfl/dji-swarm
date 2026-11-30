@@ -289,7 +289,9 @@ def unity_requirements(clip_dir, cam, n_drones):
         "fx": scene_plane.wire_focal_px(cam),
         "vfov_deg": cam.get('vfov_deg') or 46.4,
         "plane_mode": unity_meta.PLANE_MODE_FORMATION_RELATIVE,
-        "blend_mode": unity_meta.BLEND_NEAREST,
+        "blend_mode": unity_meta.BLEND_MULTIBAND,
+        "sweep_enabled": True,
+        "refine_enabled": True,
         "wire_version": unity_meta.PLANAR_WIRE_VERSION,
         "drones": n_drones,
     }
@@ -1124,15 +1126,16 @@ def main():
               "owns the metadata,\nand planar_inputs_ready() refuses PLANAR without "
               "wire version + intrinsics + a plane):")
         print("  PyUniSharingFast: typeOfStitcher=PLANAR, useManualIntrinsics=true,")
-        print("                    manualVerticalFovDeg={}, planarBlendMode=Nearest,"
+        print("                    manualVerticalFovDeg={}, planarBlendMode=Multiband,"
               .format(cam.get('vfov_deg', 46.4)))
+        print("                    planarPlaneSweep=true, planarPoseRefine=true,")
         print("                    scenePlaneMode=FormationRelative{}".format(
             "" if drives_standoff else
             ", planarStandoffMetres={}".format(
                 standoff or "<distance to the surface>")))
     else:
-        print("  needs: PLANAR, manualVerticalFovDeg {}, blend Nearest, "
-              "FormationRelative{}".format(
+        print("  needs: PLANAR, manualVerticalFovDeg {}, blend Multiband, "
+              "plane estimate + pose refiner on, FormationRelative{}".format(
                   cam.get('vfov_deg', 46.4),
                   "" if drives_standoff else ", standoff {}".format(standoff or "?")))
     if drives_standoff:

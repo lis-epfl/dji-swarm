@@ -212,6 +212,30 @@ MUTANTS = {
     "N45": ("the yaw stick's full-stick rate changed (60 deg/s, above the "
             "clamp)", ["unit"],
             [(JC, "YAW_RATE_DEG_S   = 40.0 ", "YAW_RATE_DEG_S   = 60.0 ")]),
+    # 2026-11-30: joystick_controller.py arms only from the GUI's Start.
+    "N46": ("the joystick's s1 arms VS again (the latched +1 of the first "
+            "packet enables VS with no operator action)", ["sitl_joystick"],
+            [(JC, '        ui["joystick"] = state is not None\n',
+              '        ui["joystick"] = state is not None\n'
+              '        if state is not None and state.s1 == 1 and not vs_local:\n'
+              '            controller.enable_vs()\n'
+              '            vs_local = True\n')]),
+    "N47": ("the single-drone Start ignores the no-joystick gate",
+            ["sitl_joystick"],
+            [(JC, "                if state is None:\n"
+                  "                    why = (\"no joystick input",
+              "                if False:\n"
+              "                    why = (\"no joystick input")]),
+    # 2026-11-30: the RC Pro bridge is the only joystick; the Taranis is retired.
+    "N48": ("dji-flocking.ps1 starts the retired Taranis readController.py",
+            ["launchers"], [("AOS server/dji-flocking.ps1",
+                             '$CtrlCmd  = "python -m rcjoy bridge --profile flocking"',
+                             '$CtrlCmd  = "python readController.py"')]),
+    "N49": ("dji-joystick.ps1 starts the bridge with the flocking profile "
+            "(angular.x = the spacing dial, not the gimbal)", ["launchers"],
+            [("AOS server/dji-joystick.ps1",
+              '$CtrlCmd = "python -m rcjoy bridge --profile joystick"',
+              '$CtrlCmd = "python -m rcjoy bridge --profile flocking"')]),
 }
 
 FIELD_BINARIES = ("ds_wrapper.cp37-win_amd64.pyd", "DroneSwarmServer.exe",

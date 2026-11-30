@@ -184,6 +184,14 @@
     # does not push telemetry. CLI: -NoGui
     NoGui = $false
 
+    # The joystick RC Pro (LIS_CONTROLLER app) that the "controller" pane's
+    # `rcjoy bridge` reads. '' = find it: the bridge tries the last RC it used
+    # and a broadcast on the switch, and remembers every RC it locks onto, so
+    # an address is needed once at most (e.g. when the firewall blocks the
+    # broadcast reply). The RC shows it in the chip at the top of its screen.
+    # CLI: -RcIP
+    RcIP = ''
+
     # Publish 800x450 frames to the DroneFeedSharedMemory feed pipeline from
     # INSIDE swarm_flocking.py (--image-stream). Runs off the telemetry
     # threads' existing image fetches, so it cannot slow the cmd/telem rates

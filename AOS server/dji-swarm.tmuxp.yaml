@@ -6,8 +6,8 @@
 #
 # Launches the two halves of the control pipeline side by side:
 #   left pane:  joystick_controller.py  (this repo, drives the drone via ds_wrapper)
-#   right pane: readController.py       (vr-swarm-simulation, reads the gamepad and
-#                                        ships JoystickData JSON over UDP :5055)
+#   right pane: rcjoy bridge            (../rc-joystick/pc, reads the joystick RC Pro
+#                                        and ships the joystick JSON over UDP :5055)
 #
 # Usage:
 #   tmuxp load dji-swarm.tmuxp.yaml
@@ -24,6 +24,6 @@ windows:
       - start_directory: "/mnt/c/Users/jarvis/Documents/DJI_Swarm/AOS server"
         shell_command:
           - python joystick_controller.py
-      - start_directory: "/mnt/c/Users/jarvis/Documents/vr-swarm-simulation/Assets/script/control"
+      - start_directory: "/mnt/c/Users/jarvis/Documents/DJI_Swarm/rc-joystick/pc"
         shell_command:
-          - python readController.py
+          - python -m rcjoy bridge --profile joystick

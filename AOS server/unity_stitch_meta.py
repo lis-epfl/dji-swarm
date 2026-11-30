@@ -95,8 +95,12 @@ OFF_STANDOFF_SOURCE = 396     # uint8
 PLANE_MODES = {0: "Auto", 1: "Facade", 2: "Nadir", 3: "Manual",
                4: "FormationRelative"}
 PLANE_MODE_FORMATION_RELATIVE = 4
-BLEND_MODES = {0: "Feather", 1: "Nearest"}
+BLEND_MODES = {0: "Feather", 1: "Nearest", 2: "Multiband"}
 BLEND_NEAREST = 1
+# The sim's choice for real drones since 2026-11-13 (DJIScene.unity): Nearest's
+# one-view-per-pixel partition for the detail, cross-faded low frequencies after
+# matching each aircraft's exposure, so the auto-exposure step at a seam fades.
+BLEND_MULTIBAND = 2
 POSE_SOURCES = {0: "GroundTruth", 1: "NoisyState", 2: "GroundTruthPlusGnss"}
 CANVAS_MODES = {0: "Fixed", 1: "AutoFit"}
 # The RESOLVED source, not the requested one: PyUniSharingFast.planarStandoffSource is
@@ -112,7 +116,8 @@ STANDOFF_TOL_M = 0.05
 
 # Fields worth reporting a mid-replay change of, and how to render them.
 watch_fields = ("stitcher", "plane_mode", "standoff", "blend_mode",
-                "sweep_enabled", "sweep_range", "standoff_source")
+                "sweep_enabled", "refine_enabled", "sweep_range",
+                "standoff_source")
 
 # Parsed key -> the name of the field as it appears in the Unity inspector. Every
 # message aimed at the operator uses these: the parsed names are this module's
@@ -124,6 +129,7 @@ INSPECTOR_NAMES = {
     "standoff_source": "standoff in force",
     "blend_mode": "planarBlendMode",
     "sweep_enabled": "planarPlaneSweep",
+    "refine_enabled": "planarPoseRefine",
     "sweep_range": "planarSweepRange",
     "fx": "manualVerticalFovDeg",
 }
@@ -263,7 +269,7 @@ def compare(meta, want):
     """`(mismatches, info)` for a clip's requirements against the live settings.
 
     `want` keys: `stitcher`, `fx`, `plane_mode`, `standoff`, `blend_mode`,
-    `wire_version`. Each mismatch is `(inspector_field, current, needed)` using
+    `sweep_enabled`, `refine_enabled`, `wire_version`. Each mismatch is `(inspector_field, current, needed)` using
     the names as they appear in the Unity inspector, because that is what the
     operator has to go and find.
     """
@@ -294,13 +300,22 @@ def compare(meta, want):
                     BLEND_MODES.get(meta["blend_mode"], str(meta["blend_mode"])),
                     BLEND_MODES.get(want["blend_mode"], str(want["blend_mode"]))))
 
+    # The two warp-thread estimators. Since 2026-11-13 the sim's DJI scene runs
+    # both ("turn both estimators on for real drones"): planarPlaneSweep solves
+    # the plane's orientation and distance from the images, planarPoseRefine a
+    # per-drone pose correction. Real GNSS/compass poses always need them.
+    for key, field in (("sweep_enabled", "planarPlaneSweep"),
+                       ("refine_enabled", "planarPoseRefine")):
+        if key in want and bool(meta[key]) != bool(want[key]):
+            bad.append((field, "on" if meta[key] else "off",
+                        "on" if want[key] else "off"))
+
     # Notes label themselves, so `describe` can print them outside the "change
     # these" block without them reading as more fields to change.
-    if meta["sweep_enabled"] and meta["sweep_range"] > 0.0:
-        info.append("note: planarPlaneSweep is ON (range {:.2f} m, {} steps): it "
-                    "moves the plane off the standoff you set, so turn it off "
-                    "while stepping the standoff by hand."
-                    .format(meta["sweep_range"], meta["sweep_steps"]))
+    if meta["sweep_enabled"] and want.get("standoff"):
+        info.append("note: planarPlaneSweep is ON: it moves the plane off the "
+                    "standoff you type, so turn it off while stepping the "
+                    "standoff by hand, and on again for the real run.")
     if meta["block_count"] and meta["block_count"] < want.get("drones", 0):
         info.append("note: blockImageCount is {} but the clip has {} drones — "
                     "the count is only a scan hint now, but check the scene "
@@ -376,7 +391,9 @@ def _selftest():
     struct.pack_into('<ffff', buf, OFF_FX, 525.0, 525.0, 400.0, 225.0)
     struct.pack_into('<BB', buf, OFF_PLANE_VALID, 1,
                      PLANE_MODE_FORMATION_RELATIVE)
-    struct.pack_into('<B', buf, OFF_BLEND_MODE, BLEND_NEAREST)
+    struct.pack_into('<B', buf, OFF_BLEND_MODE, BLEND_MULTIBAND)
+    struct.pack_into('<BB', buf, OFF_SWEEP_ENABLED, 1, 1)
+    struct.pack_into('<fi', buf, OFF_SWEEP_RANGE, 4.0, 7)
     struct.pack_into('<f', buf, OFF_STANDOFF, 33.88)
     struct.pack_into('<B', buf, OFF_STANDOFF_SOURCE, STANDOFF_SOURCE_PC)
     struct.pack_into('<I', buf, OFF_HEARTBEAT, 1234)
@@ -399,9 +416,12 @@ def _selftest():
 
     want = {"stitcher": "PLANAR", "fx": 525.0, "vfov_deg": 46.4,
             "plane_mode": PLANE_MODE_FORMATION_RELATIVE, "standoff": 33.88,
-            "blend_mode": BLEND_NEAREST, "wire_version": 2, "drones": 3}
+            "blend_mode": BLEND_MULTIBAND, "sweep_enabled": True,
+            "refine_enabled": True, "wire_version": 2, "drones": 3}
     bad, _info = compare(m, want)
     check("a correctly configured scene reports nothing", not bad, bad)
+    check("Multiband parses by name",
+          BLEND_MODES.get(m["blend_mode"]) == "Multiband", m["blend_mode"])
 
     # Every mismatch the operator can cause, one at a time.
     m2 = dict(m, stitcher="STABSTITCH")
@@ -422,9 +442,20 @@ def _selftest():
               in compare(m6, want)[0]))
     check("a standoff nudge inside tolerance is not caught",
           not compare(dict(m, standoff=33.90), want)[0])
-    check("the sweep is reported as info",
-          any("planarPlaneSweep" in n for n in
-              compare(dict(m, sweep_enabled=True, sweep_range=4.0), want)[1]))
+    m7 = dict(m, blend_mode=BLEND_NEAREST)
+    check("Nearest blend is caught (the scene wants Multiband)",
+          any(f == "planarBlendMode" for f, _c, _n in compare(m7, want)[0]))
+    check("the plane estimate off is caught",
+          any(f == "planarPlaneSweep" for f, _c, _n
+              in compare(dict(m, sweep_enabled=False), want)[0]))
+    check("the pose refiner off is caught",
+          any(f == "planarPoseRefine" for f, _c, _n
+              in compare(dict(m, refine_enabled=False), want)[0]))
+    check("the sweep note shows while the standoff is typed by hand",
+          any("planarPlaneSweep" in n for n in compare(m, want)[1]))
+    driven = dict(want); driven.pop("standoff")
+    check("no sweep note while the replay drives the standoff",
+          not any("planarPlaneSweep" in n for n in compare(m, driven)[1]))
 
     # A layout mismatch must be refused rather than reported as settings.
     bad_layout = bytearray(buf)

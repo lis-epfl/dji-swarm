@@ -1,8 +1,13 @@
-﻿# Launch swarm_flocking.py, readController.py, and the browser GUI in Windows
-# Terminal. Runs the multi-drone Olfati-Saber flocking controller (vs.
+﻿# Launch swarm_flocking.py, the RC Pro joystick bridge, and the browser GUI in
+# Windows Terminal. Runs the multi-drone Olfati-Saber flocking controller (vs.
 # dji-joystick.ps1 which runs the single-drone direct-stick controller).
 #
 # Layout: flocking (left) | controller (right top) / swarm-gui (right bottom).
+# The "controller" pane is `python -m rcjoy bridge --profile flocking` from
+# ..\rc-joystick\pc: it reads the joystick RC Pro (the LIS_CONTROLLER app) and
+# sends the joystick JSON to swarm_flocking.py on UDP :5055. It finds the RC by
+# itself (the last RC used, plus a broadcast); -RcIP / config key RcIP gives it
+# the address when it cannot. See rc-joystick\README.md.
 # The flocking controller pushes telemetry to the GUI by default; swarm_gui.py
 # serves the map and (with --open) opens it in the browser automatically.
 # Image streaming to the stitcher pipeline (BlockSharedMemory) is no longer a
@@ -83,6 +88,9 @@
 #   .\dji-flocking.ps1 -Offline       # the GUI's obstacle map / Pick building use cached
 #                                     # geodata only (prepare the site at the office first,
 #                                     # e.g. with .\dji-gui.ps1); config key GeodataOffline.
+#   .\dji-flocking.ps1 -RcIP 192.168.100.50   # the joystick RC Pro's address (the chip at
+#                                     # the top of LIS_CONTROLLER's screen). Needed once
+#                                     # only: the bridge remembers the last RC it used.
 #   .\dji-flocking.ps1 -Config .\my-other.psd1   # use a different config file
 #
 # If PowerShell blocks the script, either run once with:
@@ -135,6 +143,7 @@ param(
     [switch]$NoLinkScan,
     [string]$AirlinkMode,
     [switch]$Offline,
+    [string]$RcIP,
     # Print the exact pane command lines (after the config merge and the
     # validation below) as one PRINTARGS_JSON: line, and open nothing. Used by
     # the pre-flight bench (preflight_bench.py) to check this config against
@@ -163,6 +172,7 @@ $settings = @{
     LinkScan = $true; AirlinkMode = ''
     RecordingDir = 'recordings'; RecordMaxSeconds = 120.0
     GeodataOffline = $false
+    RcIP = ''
 }
 
 if (-not (Test-Path $Config)) {
@@ -222,6 +232,7 @@ if ($NoIdentityCheck)                               { $settings.IdentityCheck = 
 if ($NoLinkScan)                                    { $settings.LinkScan = $false }
 if ($PSBoundParameters.ContainsKey('AirlinkMode'))  { $settings.AirlinkMode = $AirlinkMode }
 if ($PSBoundParameters.ContainsKey('Offline'))      { $settings.GeodataOffline = [bool]$Offline }
+if ($PSBoundParameters.ContainsKey('RcIP'))         { $settings.RcIP = $RcIP }
 
 $Drones       = [int]$settings.Drones
 $HttpPort     = [int]$settings.HttpPort
@@ -266,6 +277,7 @@ $AirlinkMode      = "$($settings.AirlinkMode)".Trim().ToLower()
 $RecordingDir     = "$($settings.RecordingDir)".Trim()
 $RecordMaxSeconds = [double]$settings.RecordMaxSeconds
 $GeodataOffline   = [bool]$settings.GeodataOffline
+$RcIP             = "$($settings.RcIP)".Trim()
 
 # Command-path mode from the DroneIPs value:
 #   @()                     -> 'auto'    (swarm_flocking.py discovers the RC IPs from
@@ -343,6 +355,12 @@ foreach ($bw in $AirlinkBandwidth) {
         throw "AirlinkBandwidth entries must be 40, 20, 10, 5 or '-' (MHz) (got '$bw')"
     }
 }
+# The joystick RC's address goes to `rcjoy bridge --rc`. Empty = the bridge finds it.
+$RcIPParsed = $null
+if ($RcIP -and -not ($RcIP -match '^\d{1,3}(\.\d{1,3}){3}$' -and
+                     [System.Net.IPAddress]::TryParse($RcIP, [ref]$RcIPParsed))) {
+    throw "RcIP must be an IPv4 address or '' (got '$RcIP')"
+}
 
 $CmdPathDesc = switch ($CmdMode) {
     'auto'     { "auto-discover RC IPs from DroneSwarmServer (drone id = server slot)" }
@@ -363,7 +381,8 @@ Write-Host ("[dji-flocking] config $Config -> drones=$Drones slow=$Slow gimbal=$
             "c2Beta=$C2Beta maxObs=$MaxObs cDamp=$CDamp dDamp=$DDamp cCore=$CCore " +
             "slideHeadOn=$SlideHeadOn lookGapShift=$LookGapShift " +
             "httpPort=$HttpPort cmdPath=$CmdPathDesc airlink=$AirlinkDesc " +
-            "linkScan=$LinkScan airlinkMode=$(if ($AirlinkMode) { $AirlinkMode } else { 'unchanged' }) recordDir=$RecordingDir recordMax=${RecordMaxSeconds}s")
+            "linkScan=$LinkScan airlinkMode=$(if ($AirlinkMode) { $AirlinkMode } else { 'unchanged' }) recordDir=$RecordingDir recordMax=${RecordMaxSeconds}s " +
+            "joystickRc=$(if ($RcIP) { $RcIP } else { 'auto' })")
 
 # --- Build the swarm_flocking.py CLI -----------------------------------------
 # Format doubles invariantly so the decimal point survives locales that use a
@@ -469,18 +488,18 @@ $GuiArgs = if ($GeodataOffline) { " --offline" } else { "" }
 
 $FlockArgs = "$SlowArg$GimbalArg$HeadingArg$PlaneArg$CvmArg$R0Arg$ScaleArg$ImageStreamArg$DroneIPsArg$IdentityArg$MinSepArg$DObsArg$R0ObsArg$CObsArg$ShieldArg$AirlinkArg$LinkScanArg$AirlinkModeArg$RecordArg"
 
-# The readController pane sources the conda hook and activates this env
-# before launching the script. Edit if your miniconda lives elsewhere.
-$CondaHook = "C:\Users\jarvis\AppData\Local\miniconda3\shell\condabin\conda-hook.ps1"
-$EnvName   = "stitching"
-$AosDir    = "C:\Users\jarvis\Documents\DJI_Swarm\AOS server"
-$CtrlDir   = "C:\Users\jarvis\Documents\vr_swarm_simulation\Assets\Scripts\Control"
+# The joystick pane runs the RC Pro bridge from this repo (stdlib Python,
+# no conda env). The flocking profile puts the spacing on the right dial,
+# in swarm_flocking.py's 0.6-1.4 range.
+$AosDir    = $PSScriptRoot
+$CtrlDir   = (Resolve-Path (Join-Path $PSScriptRoot '..\rc-joystick\pc')).Path
 
 # The pane command lines, built once so -PrintArgs prints exactly what runs.
 $FlockCmd = "python swarm_flocking.py --drones $Drones$FlockArgs"
 if ($NoGui) { $FlockCmd += " --no-gui" }
 $GuiCmd   = "python swarm_gui.py --http-port $HttpPort --open$GuiArgs"
-$CtrlCmd  = "python readController.py"
+$CtrlCmd  = "python -m rcjoy bridge --profile flocking"
+if ($RcIP) { $CtrlCmd += " --rc $RcIP" }
 
 if ($PrintArgs) {
     $out = [ordered]@{
@@ -490,8 +509,6 @@ if ($PrintArgs) {
         drones = $Drones
         aos_dir = $AosDir
         controller_dir = $CtrlDir
-        conda_hook = $CondaHook
-        conda_env = $EnvName
     }
     Write-Output ("PRINTARGS_JSON:" + ($out | ConvertTo-Json -Compress))
     return
@@ -514,7 +531,7 @@ if ($NoGui) {
         PowerShell -NoExit -Command "$FlockCmd" `
       `; split-pane -V --size 0.25 --title "controller" `
         -d "$CtrlDir" `
-        PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; $CtrlCmd"
+        PowerShell -NoExit -Command "$CtrlCmd"
 }
 else {
     wt.exe --size 240,60 `
@@ -523,7 +540,7 @@ else {
         PowerShell -NoExit -Command "$FlockCmd" `
       `; split-pane -V --size 0.25 --title "controller" `
         -d "$CtrlDir" `
-        PowerShell -NoExit -Command "& '$CondaHook' \; conda activate $EnvName \; $CtrlCmd" `
+        PowerShell -NoExit -Command "$CtrlCmd" `
       `; split-pane -H --size 0.45 --title "swarm-gui" `
         -d "$AosDir" `
         PowerShell -NoExit -Command "$GuiCmd"

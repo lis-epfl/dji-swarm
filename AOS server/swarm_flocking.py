@@ -1372,14 +1372,14 @@ def run(swarm, receiver, olfati, swarming, dry_run=False, vel_frame="ned",
         if sw and not last_swarming:
             # Joystick gate: refuse to arm without a live joystick feed. js is
             # None when nothing fresh arrived on :5055 inside the receiver's
-            # staleness window (readController.py not running, or the physical
-            # controller unplugged) — armed drones would flock with zero
+            # staleness window (the rcjoy bridge not running, or the joystick
+            # RC Pro not streaming) — armed drones would flock with zero
             # operator input and no way to steer them clear of trouble.
             # --dry-run skips the gate (desk testing, nothing flies).
             if js is None and not dry_run:
-                refuse_start("no joystick input — start readController.py / "
-                             "reconnect the controller, then press Start "
-                             "again", "START_REFUSED_NO_JOYSTICK")
+                refuse_start("no joystick input — check the rcjoy bridge pane "
+                             "and LIS_CONTROLLER on the joystick RC, then "
+                             "press Start again", "START_REFUSED_NO_JOYSTICK")
                 time.sleep(0.02)
                 continue
             # Shapes gate: arm only while this controller is flying exactly

@@ -13,7 +13,9 @@ ps1        every PowerShell script parses, and string literals in files
 launchers  each launcher's real command line (via -PrintArgs, so with the
            operator's flocking.config.psd1) parses and passes the script's own
            validation; the "omit when equal to the default" literals and the
-           duplicated bounds match the scripts; no unknown config keys
+           duplicated bounds match the scripts; no unknown config keys; each
+           joystick pane is `python -m rcjoy bridge` (the RC Pro) with the
+           right profile, sending to the controller's port
 protocol   Python <-> Android: every command Python sends is one
            SwarmActivity handles, AIRLINK: keys, VS: field count, diagnostic
            prefixes and topics, LINKSCAN fields; the server's MQTT topic
@@ -311,7 +313,9 @@ def check_launchers(rep):
     plan = [("dji-flocking.ps1", "flocking", "swarm_flocking.py"),
             ("dji-flocking.ps1", "gui", "swarm_gui.py"),
             ("dji-gui.ps1", "gui", "swarm_gui.py"),
-            ("dji-joystick.ps1", "joystick", "joystick_controller.py")]
+            ("dji-joystick.ps1", "joystick", "joystick_controller.py"),
+            # The GUI is how joystick_controller.py arms VS (Start/Stop).
+            ("dji-joystick.ps1", "gui", "swarm_gui.py")]
     printed = {}
     for launcher, key, want in plan:
         if launcher not in printed:
@@ -410,17 +414,78 @@ def check_launchers(rep):
         rep.check(k in known, "flocking.config.psd1 key %r is unknown to "
                   "dji-flocking.ps1 and is silently ignored (typo?)" % k)
 
-    # The external pieces a field launch needs.
-    fl = printed.get("dji-flocking.ps1") or {}
-    for key, what in (("conda_hook", "conda hook"),):
-        if fl.get(key) and not os.path.isfile(fl[key]):
-            rep.warn("%s %s not found" % (what, fl[key]))
-    if fl.get("controller_dir") and not os.path.isfile(
-            os.path.join(fl["controller_dir"], "readController.py")):
-        rep.warn("readController.py not found in %s" % fl["controller_dir"])
+    # The joystick pane: the RC Pro bridge (rc-joystick/pc), never the retired
+    # Taranis readController.py. Its profile decides what angular.x carries
+    # (flocking: spacing; joystick: the gimbal), and its output must reach the
+    # port the controller listens on.
+    for launcher, profile, ctl_key in (
+            ("dji-flocking.ps1", "flocking", "flocking"),
+            ("dji-joystick.ps1", "joystick", "joystick")):
+        check_bridge_pane(rep, launcher, printed.get(launcher) or {},
+                          profile, ctl_key, parsers)
     return ("launcher command lines (with flocking.config.psd1) pass the "
             "scripts' flags and validation; %d default literals, %d config "
-            "keys checked" % (found, len(keys)))
+            "keys checked; both joystick panes run rcjoy bridge" % (found, len(keys)))
+
+
+RCJOY_PC = os.path.join(REPO, "rc-joystick", "pc")
+
+
+def check_bridge_pane(rep, launcher, printed, profile, ctl_key, parsers):
+    """The launcher's "controller" pane must be `python -m rcjoy bridge` in
+    rc-joystick/pc, with `profile`, sending to the port the `ctl_key`
+    command's controller listens on."""
+    line = printed.get("controller")
+    if not printed:
+        return                      # -PrintArgs already failed above
+    if not line:
+        rep.fail("%s -PrintArgs has no 'controller' (joystick) command" % launcher)
+        return
+    try:
+        tool, args = split_command(line)
+    except ValueError as e:
+        rep.fail("%s controller pane: %s" % (launcher, e))
+        return
+    if not (tool == "-m" and args[:2] == ["rcjoy", "bridge"]):
+        rep.fail("%s's joystick pane runs %r, expected 'python -m rcjoy bridge "
+                 "...' (the RC Pro joystick; the Taranis is retired)" % (launcher, line))
+        return
+    cdir = printed.get("controller_dir") or ""
+    rep.check(os.path.normcase(os.path.abspath(cdir)) ==
+              os.path.normcase(os.path.abspath(RCJOY_PC)),
+              "%s starts the bridge in %r, expected %s (where `-m rcjoy` resolves)"
+              % (launcher, cdir, RCJOY_PC))
+    if RCJOY_PC not in sys.path:
+        sys.path.insert(0, RCJOY_PC)
+    from rcjoy.__main__ import _args as rcjoy_args
+    from rcjoy.bridge import parse_out
+    try:
+        with _quiet():
+            old = sys.stderr
+            sys.stderr = io.StringIO()
+            try:
+                ns = rcjoy_args(args[1:])
+            finally:
+                sys.stderr = old
+    except SystemExit:
+        rep.fail("%s passes flags rcjoy bridge does not accept: %s" % (launcher, line))
+        return
+    rep.check(ns.profile == profile, "%s runs the bridge with --profile %s, "
+              "expected %s: angular.x would carry the wrong dial"
+              % (launcher, ns.profile, profile))
+    outs = [parse_out(o) for o in (ns.out or ["127.0.0.1:5055"])]
+    port = 5055
+    ctl_line = printed.get(ctl_key)
+    module = {"flocking": "swarm_flocking", "joystick": "joystick_controller"}[ctl_key]
+    if ctl_line and module in parsers:
+        try:
+            with _quiet():
+                port = parsers[module].parse_args(split_command(ctl_line)[1]).port
+        except SystemExit:
+            pass                    # reported by the flag check above
+    rep.check(any(h in ("127.0.0.1", "localhost") and p == port for h, p in outs),
+              "%s's bridge sends to %s, but the controller listens on :%d"
+              % (launcher, ns.out, port))
 
 
 # ----------------------------------------------------------- protocol
