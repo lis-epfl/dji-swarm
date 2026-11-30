@@ -52,7 +52,7 @@ from swarm_slide import aimed_at, slide_command
 
 # ---- defaults (the launcher and flocking.config.psd1 repeat these) ----------
 # Chosen on bench/law_replica.py with the measured loop delay (2026-11-26; the
-# numbers are in TODO.md, "Update the flocking algorithm"). 0 turns a term off.
+# numbers are in TODO_NOTES.md, "Update the flocking algorithm"). 0 turns a term off.
 #   c2_beta 0.5   by itself it first oscillates at 1.5-2.0; 0.7 is the most
 #                 that keeps a factor of two.
 #   max_obs 0     the smooth form lowers the push everywhere (6.2 -> 4.3 m/s

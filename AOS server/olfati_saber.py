@@ -1167,7 +1167,7 @@ class ObstacleAvoidance:
 # Pushed at a wall, only the front drones feel the β repulsion, and even they
 # only stop where repulsion == stick, i.e. deep in the repulsion zone. The
 # drones behind feel nothing and close on the stopped front row at full stick
-# until the min-separation failsafe stops the swarm (TODO.md, "Tune obstacle
+# until the min-separation failsafe stops the swarm (TODO_NOTES.md, "Tune obstacle
 # avoidance"; reproduced by the bench's 6-drone obstacle push). The shields act
 # on the STICK ONLY — never on cohesion or the obstacle force — and only ever
 # REMOVE part of it: never reverse, never lengthen. So the operator can always

@@ -18,7 +18,7 @@ after a refactor that moves a mutant's target text (it then reports STALE:
 update the mutant, it is not a pass). Opt-in, not part of any tier: most
 mutants need the ~3.5 min simulated flight. It started on 2026-11-25 as an
 adversarial review of the new bench, which caught 4 of the first 21; see
-TODO.md (Ground tests).
+TODO_NOTES.md (Build a pre-flight bench test).
 
 Exit code: 0 when every mutant was caught, 1 otherwise, 2 on setup errors.
 """

@@ -2,8 +2,11 @@
 
 This file provides guidance to AI coding agents when working with code in this repository.
 
-**Task list:** open work lives in [`TODO.md`](TODO.md). Read it before starting a task, and
-tick or update the matching item in the same change that completes or advances it.
+**Task list:** open work lives in [`TODO.md`](TODO.md), a short list for the operator: one line
+of a few words per item, finished items ticked and moved to its **Done** section. Put all
+detail (context, measurements, dated outcomes) in [`TODO_NOTES.md`](TODO_NOTES.md), under a
+heading with the item's name. Read both before starting a task, and update both in the same
+change that completes or advances it.
 
 **Pre-flight bench:** after any change that can affect flight, run `python preflight_bench.py`
 from `AOS server/` (about 3.5 min; no hardware, admin or network) and do not call the change
@@ -1118,7 +1121,7 @@ rate into 0 and keeps the previous altitude. `parse_telemetry_unchecked` is for 
     that are not fenced out. The damper and the neighbour shield also see fenced-out ones.
   - **The replica's verdict on the loop as a whole** (`bench/law_replica.py`): open sky is
     stable at 3× the loop gain, but a row held at a wall has a gain margin of only ~1.5
-    with 6 drones and under 1.25 with 10. Read TODO.md ("Tune obstacle avoidance") before
+    with 6 drones and under 1.25 with 10. Read TODO_NOTES.md ("Tune obstacle avoidance") before
     flying 10 drones at buildings.
 - **Vertical-plane mode owns the altitude channel, and altitude frames are per-aircraft.**
   With the wall up, each drone gets its OWN `VS:` throttle value instead of the shared

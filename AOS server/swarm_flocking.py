@@ -246,7 +246,7 @@ DEFAULT_MIN_SEPARATION_M = 3.0
 # Stick shields (olfati_saber.remove_inward / neighbour_shield, ported from the
 # Unity sim). The stick is a feed-forward every drone gets in full, so pushed
 # at a wall only the front row felt the repulsion and the rest closed on it
-# until min-separation stopped the swarm (6 drones: 1.2 m apart, TODO.md "Tune
+# until min-separation stopped the swarm (6 drones: 1.2 m apart, TODO_NOTES.md "Tune
 # obstacle avoidance"). The shields only REMOVE stick: the part heading into
 # an obstacle/geofence within DEFAULT_D_SHIELD_M, and the part closing on a
 # neighbour faster than a DEFAULT_NEIGHBOUR_DECEL brake could shed before
@@ -259,7 +259,7 @@ DEFAULT_MIN_SEPARATION_M = 3.0
 # (0.40 s dead time + 0.25 s lag) and the obstacle force's present gate: 6
 # drones at 8 m spacing then hold 3.2 m apart and 2.9 m off the wall, 10 hold
 # 2.8 m, and the row held at a wall has a gain margin of only about 1.5
-# (TODO.md, "Tune obstacle avoidance").
+# (TODO_NOTES.md, "Tune obstacle avoidance").
 DEFAULT_D_SHIELD_M = 10.0
 DEFAULT_NEIGHBOUR_GAP_M = 4.0
 DEFAULT_NEIGHBOUR_DECEL = 1.5
