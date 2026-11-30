@@ -49,6 +49,13 @@ Details for each item: [TODO_NOTES.md](TODO_NOTES.md). Finished items move to **
 - [ ] Fly with the current interface and 6 drones
 - [ ] Fly the interface with 10 drones
 
+## Purchases
+
+- [ ] More batteries
+- [ ] More battery chargers
+- [ ] USB-C chargers and cables
+- [ ] Ethernet cables
+
 ## Other
 
 ## Done
